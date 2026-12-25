@@ -324,6 +324,17 @@ function ys_run_payment_confirmation_contract(): void {
     YS_Assert::eq( 'in-flight query remains confirmation', YSPaymentConfirmation::STATUS_KEY, $in_flight->status );
     YS_Assert::eq( 'in-flight query schedules the next cumulative stage', 1, count( $GLOBALS['ys_test_scheduled_actions'] ) );
 
+    $GLOBALS['ys_test_scheduled_actions'] = array();
+    foreach ( array( '9601_1', '9601_2' ) as $reference ) {
+        $waiting = new YS_Confirmation_Test_Order();
+        $GLOBALS['ys_test_order'] = $waiting;
+        YSPaymentConfirmation::enter_confirmation( $waiting, ys_confirmation_attempt( array( 'reference' => $reference, 'started_at' => time() ) ), 'redirect' );
+    }
+    YS_Assert::eq( 'every waiting order gets its own reconciliation', array( '9601_1', '9601_2' ), array_column( array_column( $GLOBALS['ys_test_scheduled_actions'], 'args' ), 1 ) );
+    YSPaymentConfirmation::reconcile( 9601, '9601_2', 0 );
+    YS_Assert::eq( 'next stage is planned while the current job is still running', array( 9601, '9601_2', 1 ), end( $GLOBALS['ys_test_scheduled_actions'] )['args'] );
+    $GLOBALS['ys_test_order'] = $in_flight;
+
     $queries_before = $api->payment_queries;
     YSPaymentConfirmation::reconcile( 9601, 'stale-reference', 1 );
     YS_Assert::eq( 'stale reference is a no-op before API query', $queries_before, $api->payment_queries );

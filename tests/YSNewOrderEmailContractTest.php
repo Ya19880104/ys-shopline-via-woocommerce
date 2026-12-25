@@ -223,5 +223,13 @@ function ys_run_new_order_email_contract(): void {
     YS_Assert::eq( 'retry uses the native new-order email and succeeds once', 2, $failed_email->trigger_calls );
     YS_Assert::eq( 'successful retry records the native sent flag', true, $failed->new_order_email_sent );
 
+    $stubborn = new YS_New_Order_Email_Test_Order( 9810 );
+    $GLOBALS['ys_test_order'] = $stubborn;
+    $GLOBALS['ys_test_scheduled_actions'] = array();
+    WC()->mailer()->emails = array( 'WC_Email_New_Order' => new YS_New_Order_Email_Test_Email( true, 'merchant@example.test', false ) );
+    YSPaymentConfirmation::maybe_send_admin_new_order_email( $stubborn->get_id(), $stubborn );
+    YSPaymentConfirmation::retry_admin_new_order_email( $stubborn->get_id(), 2 );
+    YS_Assert::eq( 'last try is planned while the second one is still running', array( array( 9810, 2 ), array( 9810, 3 ) ), array_column( $GLOBALS['ys_test_scheduled_actions'], 'args' ) );
+
     $GLOBALS['wpdb'] = null;
 }

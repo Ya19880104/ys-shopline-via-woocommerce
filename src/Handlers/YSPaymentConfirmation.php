@@ -825,7 +825,8 @@ final class YSPaymentConfirmation {
                 && as_has_scheduled_action( self::SCHEDULE_HOOK, $args, self::SCHEDULE_GROUP ) ) {
                 return;
             }
-            as_schedule_single_action( $timestamp, self::SCHEDULE_HOOK, $args, self::SCHEDULE_GROUP, true );
+            // 不用 $unique：它只比對 hook 與 group、不看參數，會擋掉別張訂單與下一階段的排程。
+            as_schedule_single_action( $timestamp, self::SCHEDULE_HOOK, $args, self::SCHEDULE_GROUP );
             return;
         }
 
@@ -1397,8 +1398,7 @@ final class YSPaymentConfirmation {
                 time() + self::NEW_ORDER_EMAIL_RETRY_DELAY,
                 self::NEW_ORDER_EMAIL_RETRY_HOOK,
                 $args,
-                self::SCHEDULE_GROUP,
-                true
+                self::SCHEDULE_GROUP
             );
             if ( $action_id ) {
                 return;
