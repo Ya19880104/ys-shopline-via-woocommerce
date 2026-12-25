@@ -193,8 +193,8 @@ final class YSOrderPaymentAdmin {
 		}
 		$resolved_at = time();
 		$order->update_meta_data( YSOrderMeta::MANUAL_REVIEW_RESOLVED, $resolved_at );
-		$refund_review = $order->get_meta( YSOrderMeta::REFUND_REVIEW );
-		if ( is_array( $refund_review ) && '' !== (string) ( $refund_review['type'] ?? '' ) ) {
+		if ( self::has_open_refund_review( $order ) ) { // 先前已經結案的不算：現在可能有另一筆退款還在等結果。
+			$refund_review                = $order->get_meta( YSOrderMeta::REFUND_REVIEW );
 			$refund_review['resolved_at'] = $resolved_at;
 			$refund_review['resolved_by'] = get_current_user_id();
 			$order->update_meta_data( YSOrderMeta::REFUND_REVIEW, $refund_review );

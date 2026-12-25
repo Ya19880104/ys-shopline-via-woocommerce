@@ -342,6 +342,24 @@ function ys_run_refund_record_contract(): void {
 	YSRefundReconciliation::handle_webhook( $order, array_merge( $notice, array( 'status' => 'FAILED' ) ), 'trade.refund.failed' );
 	YS_Assert::eq( 'notice of a failed refund removes the unfinished record too', array( array(), '' ), array( $order->refunds, ys_refund_record_attempt( $order ) ) );
 
+	echo "== Refund record: another plugin breaks while the review note is written ==\n";
+
+	foreach ( array( 'refused repeat' => array( 0, new WP_Error( '1014', 'Refused', array( 'http_status' => 400 ) ) ), 'last job' => array( 6, new WP_Error( 'http_request_failed', 'Operation timed out' ) ) ) as $name => list( $stage, $answer ) ) {
+		list( $order, $api ) = ys_refund_record_fixture();
+		$api->create_responses = array( new WP_Error( 'http_request_failed', 'Operation timed out' ), $answer );
+		ys_refund_record_press( $order, $api );
+		$order->meta[ YSOrderMeta::REFUND_CONFIRMATION_DATA ]['stage'] = $stage;
+		$order->note_error               = new RuntimeException( 'Another plugin broke in woocommerce_order_note_added' );
+		$GLOBALS['ys_test_doing_action'] = YSRefundReconciliation::SCHEDULE_HOOK;
+		try {
+			YSRefundReconciliation::reconcile( 9201, '9201_refund_1', $stage );
+		} catch ( RuntimeException $error ) {
+			unset( $error ); // 排程記為失敗，不影響這裡要看的結果。
+		}
+		$GLOBALS['ys_test_doing_action'] = '';
+		YS_Assert::eq( "$name: the review is saved before the note", array( 'remote_status_unresolved', true ), array( $order->saved_meta[ YSOrderMeta::REFUND_REVIEW ]['type'] ?? '', 7 <= ( $order->saved_meta[ YSOrderMeta::REFUND_CONFIRMATION_DATA ]['stage'] ?? -1 ) ) );
+	}
+
 	echo "== Refund record: the safety net never harms the refund ==\n";
 
 	list( $order, $api ) = ys_refund_record_fixture();

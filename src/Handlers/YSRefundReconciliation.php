@@ -958,12 +958,12 @@ final class YSRefundReconciliation {
                     'ts'              => time(),
                 )
             );
-            if ( ! $already_recorded ) {
+            $order->save();
+            if ( ! $already_recorded ) { // 備註放最後：別的外掛在備註掛鉤出錯時，人工核對已經存好。
                 $order->add_order_note(
                     __( '⚠️ SHOPLINE 退款結果仍無法確認；SHOPLINE 可能已退款，但 WooCommerce 尚未建立退款。請至 SHOPLINE 後台核對，確認前請勿再次退款。', 'ys-shopline-via-woocommerce' )
                 );
             }
-            $order->save();
             return;
         }
 
@@ -1127,6 +1127,9 @@ final class YSRefundReconciliation {
      * 不解除鎖定、不再自動重送，留下原因請店家核對。
      */
     private static function review_refused_repeat( \WC_Order $order, array $attempt, \WP_Error $error ): \WP_Error {
+        $attempt['last_status'] = 'UNKNOWN';
+        $attempt['stage']       = count( self::SCHEDULE_DELAYS );
+        self::advance_or_review( $order, $attempt, 'query_unknown' );
         $order->add_order_note(
             sprintf(
                 /* translators: 1: SHOPLINE error code, 2: SHOPLINE error message */
@@ -1135,9 +1138,6 @@ final class YSRefundReconciliation {
                 (string) $error->get_error_message()
             )
         );
-        $attempt['last_status'] = 'UNKNOWN';
-        $attempt['stage']       = count( self::SCHEDULE_DELAYS );
-        self::advance_or_review( $order, $attempt, 'query_unknown' );
         return self::review_error();
     }
 

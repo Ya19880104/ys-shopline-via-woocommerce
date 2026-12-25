@@ -21,6 +21,8 @@ final class YS_Refund_Test_Order extends WC_Order {
 	public array $refunds = array();
 	public array $items = array();
 	public ?Throwable $save_error = null;
+	public ?Throwable $note_error = null;
+	public array $saved_meta = array();
 	/** @var array<string, mixed>|null 別的程序剛存進資料庫、這個物件還沒讀到的內容。 */
 	public ?array $stored_meta = null;
 
@@ -49,6 +51,7 @@ final class YS_Refund_Test_Order extends WC_Order {
 			throw $this->save_error;
 		}
 		$this->save_count++;
+		$this->saved_meta = $this->meta;
 	}
 
 	public function get_items(): array {
@@ -57,6 +60,9 @@ final class YS_Refund_Test_Order extends WC_Order {
 
 	public function add_order_note( string $note ): void {
 		$this->notes[] = $note;
+		if ( $this->note_error ) {
+			throw $this->note_error;
+		}
 	}
 
 	public function get_payment_method(): string {
@@ -633,6 +639,12 @@ function ys_run_refund_reconciliation_contract(): void {
 	YS_Assert::eq( 'manual refund review resolution clears the active attempt', '', $schedule_failure->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
 	$schedule_failure_history = $schedule_failure->get_meta( YSOrderMeta::REFUND_HISTORY );
 	YS_Assert::eq( 'manual refund review resolution preserves an audit history event', 'manual_review_resolved', $schedule_failure_history[0]['event'] ?? '' );
+	// 之後又有一筆退款正在等結果，店家為了付款的人工核對再按一次結案：不能把進行中的退款解鎖。
+	$running = array( 'refund_reference' => '9201_refund_2', 'last_status' => 'PROCESSING', 'stage' => 0 );
+	$schedule_failure->meta[ YSOrderMeta::REFUND_CONFIRMATION_DATA ] = $running;
+	$schedule_failure->meta[ YSOrderMeta::MANUAL_REVIEW_FLAG ]       = 'duplicate_paid';
+	$review_admin->handle_resolve_review_order_action( $schedule_failure );
+	YS_Assert::eq( 'closing a payment review keeps the refund that is still open', $running, $schedule_failure->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
 	$GLOBALS['ys_test_schedule_result'] = null;
 
 	$scheduled_reject = ys_refund_test_order();
