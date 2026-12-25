@@ -485,6 +485,14 @@ if ( ! function_exists( 'wcs_order_contains_renewal' ) ) {
 	}
 }
 
+// 測試裡直接呼叫 reconcile() 等於每小時同步；要當作排程執行時，先把這個變數設成掛鉤名稱。
+$GLOBALS['ys_test_doing_action'] = '';
+if ( ! function_exists( 'doing_action' ) ) {
+	function doing_action( ?string $hook = null ): bool {
+		return $hook === $GLOBALS['ys_test_doing_action'];
+	}
+}
+
 if ( ! function_exists( 'as_has_scheduled_action' ) ) {
 	function as_has_scheduled_action( string $hook, array $args = array(), string $group = '' ) {
 		foreach ( $GLOBALS['ys_test_scheduled_actions'] as $action ) {

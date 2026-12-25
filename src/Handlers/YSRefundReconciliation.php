@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace YangSheep\ShoplinePayment\Handlers;
 
+use YangSheep\ShoplinePayment\Utils\YSConfirmationPolicy;
 use YangSheep\ShoplinePayment\Utils\YSLogger;
 use YangSheep\ShoplinePayment\Utils\YSOrderMeta;
 use YangSheep\ShoplinePayment\Utils\YSRefundStatus;
@@ -839,10 +840,7 @@ final class YSRefundReconciliation {
     }
 
     private static function mark_schedule_failure( \WC_Order $order, array $attempt, string $message ): void {
-        $existing = $order->get_meta( YSOrderMeta::REFUND_REVIEW );
-        $already_recorded = is_array( $existing )
-            && 'reconcile_schedule_failed' === (string) ( $existing['type'] ?? '' )
-            && (string) $attempt['refund_reference'] === (string) ( $existing['reference'] ?? '' );
+        $already_recorded = self::has_review( $order, $attempt, 'reconcile_schedule_failed' );
 
         $order->update_meta_data(
             YSOrderMeta::REFUND_REVIEW,
@@ -872,9 +870,22 @@ final class YSRefundReconciliation {
         );
     }
 
+    private static function has_review( \WC_Order $order, array $attempt, string $type ): bool {
+        $review = $order->get_meta( YSOrderMeta::REFUND_REVIEW );
+        return is_array( $review )
+            && $type === (string) ( $review['type'] ?? '' )
+            && (string) $attempt['refund_reference'] === (string) ( $review['reference'] ?? '' );
+    }
+
     private static function advance_or_review( \WC_Order $order, array $attempt, string $reason ): void {
-        $attempt['stage'] = (int) ( $attempt['stage'] ?? 0 ) + 1;
+        // 排程自己一定往前走一個階段；每小時同步照時間表。
+        $attempt['stage'] = YSConfirmationPolicy::next_stage(
+            self::SCHEDULE_DELAYS,
+            (int) ( $attempt['stage'] ?? 0 ) + ( doing_action( self::SCHEDULE_HOOK ) ? 1 : 0 ),
+            time() - (int) $attempt['started_at']
+        );
         if ( ! array_key_exists( (int) $attempt['stage'], self::SCHEDULE_DELAYS ) ) {
+            $already_recorded = self::has_review( $order, $attempt, 'remote_status_unresolved' );
             $attempt['review_reason'] = $reason;
             $order->update_meta_data( YSOrderMeta::REFUND_CONFIRMATION_DATA, $attempt );
             $order->update_meta_data(
@@ -887,9 +898,11 @@ final class YSRefundReconciliation {
                     'ts'              => time(),
                 )
             );
-            $order->add_order_note(
-                __( '⚠️ SHOPLINE 退款結果仍無法確認；SHOPLINE 可能已退款，但 WooCommerce 尚未建立退款。請至 SHOPLINE 後台核對，確認前請勿再次退款。', 'ys-shopline-via-woocommerce' )
-            );
+            if ( ! $already_recorded ) {
+                $order->add_order_note(
+                    __( '⚠️ SHOPLINE 退款結果仍無法確認；SHOPLINE 可能已退款，但 WooCommerce 尚未建立退款。請至 SHOPLINE 後台核對，確認前請勿再次退款。', 'ys-shopline-via-woocommerce' )
+                );
+            }
             $order->save();
             return;
         }

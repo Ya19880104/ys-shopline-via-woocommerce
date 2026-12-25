@@ -158,7 +158,7 @@ function ys_confirmation_attempt( array $override = array() ): array {
             'currency'        => 'TWD',
             'reason'          => 'in_flight',
             'remote_status'   => 'PROCESSING',
-            'started_at'      => 1720000000,
+            'started_at'      => time() - 120,
             'stage'           => 0,
         ),
         $override
@@ -319,6 +319,7 @@ function ys_run_payment_confirmation_contract(): void {
         'CreditCard',
         array( 'value' => 10000, 'currency' => 'TWD' )
     );
+    $GLOBALS['ys_test_doing_action'] = YSPaymentConfirmation::SCHEDULE_HOOK;
     YSPaymentConfirmation::reconcile( 9601, '9601_1', 0 );
     YS_Assert::eq( 'in-flight query advances the stage', 1, $in_flight->get_meta( YSOrderMeta::CONFIRMATION_DATA )['stage'] ?? -1 );
     YS_Assert::eq( 'in-flight query remains confirmation', YSPaymentConfirmation::STATUS_KEY, $in_flight->status );
@@ -333,6 +334,20 @@ function ys_run_payment_confirmation_contract(): void {
     YS_Assert::eq( 'every waiting order gets its own reconciliation', array( '9601_1', '9601_2' ), array_column( array_column( $GLOBALS['ys_test_scheduled_actions'], 'args' ), 1 ) );
     YSPaymentConfirmation::reconcile( 9601, '9601_2', 0 );
     YS_Assert::eq( 'next stage is planned while the current job is still running', array( 9601, '9601_2', 1 ), end( $GLOBALS['ys_test_scheduled_actions'] )['args'] );
+
+    // 每小時同步與顧客重新整理完成頁也會查詢，但不能用掉一個階段，否則會提早轉人工。
+    $GLOBALS['ys_test_doing_action']      = '';
+    $GLOBALS['ys_test_scheduled_actions'] = array();
+    $synced = new YS_Confirmation_Test_Order();
+    $GLOBALS['ys_test_order'] = $synced;
+    YSPaymentConfirmation::enter_confirmation( $synced, ys_confirmation_attempt( array( 'started_at' => time() - 2400, 'stage' => 4 ) ), 'scheduled_query' );
+    $notes_before = count( $synced->notes );
+    ( new YSStatusManager() )->sync_payment_status( $synced );
+    ( new YSStatusManager() )->sync_payment_status( $synced );
+    YSPaymentConfirmation::handle_query_result( $synced, $api->payment_result );
+    YS_Assert::eq( 'queries outside the schedule do not use up a stage', array( 4, 1, $notes_before, '' ), array(
+        $synced->get_meta( YSOrderMeta::CONFIRMATION_DATA )['stage'] ?? -1, count( $GLOBALS['ys_test_scheduled_actions'] ), count( $synced->notes ), $synced->get_meta( YSOrderMeta::CONFIRMATION_REVIEW ),
+    ) );
     $GLOBALS['ys_test_order'] = $in_flight;
 
     $queries_before = $api->payment_queries;
@@ -383,7 +398,7 @@ function ys_run_payment_confirmation_contract(): void {
     $GLOBALS['ys_test_options']['admin_email'] = 'merchant@example.test';
     $review = new YS_Confirmation_Test_Order();
     $GLOBALS['ys_test_order'] = $review;
-    YSPaymentConfirmation::enter_confirmation( $review, ys_confirmation_attempt( array( 'stage' => 6 ) ), 'scheduled_query' );
+    YSPaymentConfirmation::enter_confirmation( $review, ys_confirmation_attempt( array( 'stage' => 6, 'started_at' => time() - 21600 ) ), 'scheduled_query' );
     $api->payment_result = new WP_Error( 'http_request_failed', 'timeout' );
     YSPaymentConfirmation::reconcile( 9601, '9601_1', 6 );
     YS_Assert::eq( 'final transient query remains confirmation', YSPaymentConfirmation::STATUS_KEY, $review->status );

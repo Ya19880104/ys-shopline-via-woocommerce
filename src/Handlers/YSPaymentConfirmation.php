@@ -1047,7 +1047,12 @@ final class YSPaymentConfirmation {
     private static function advance_transient( \WC_Order $order, array $attempt, string $remote_status, string $reason ): void {
         $attempt['remote_status'] = strtoupper( $remote_status );
         $attempt['reason']        = $reason;
-        $attempt['stage']         = (int) $attempt['stage'] + 1;
+        // 排程自己一定往前走一個階段；其他查詢照時間表。
+        $attempt['stage']         = YSConfirmationPolicy::next_stage(
+            YSConfirmationPolicy::query_delays( (string) $attempt['gateway'] ),
+            (int) $attempt['stage'] + ( doing_action( self::SCHEDULE_HOOK ) ? 1 : 0 ),
+            time() - (int) $attempt['started_at']
+        );
         self::enter_confirmation( $order, $attempt, 'scheduled_query' );
     }
 

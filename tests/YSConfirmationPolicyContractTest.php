@@ -69,5 +69,11 @@ function ys_run_confirmation_policy_contract(): void {
 	YS_Assert::eq( 'query stages are cumulative from attempt start', 1300, YSConfirmationPolicy::scheduled_at( 'ys_shopline_credit', 1, 1000, 1100 ) );
 	YS_Assert::eq( 'overdue query is queued five seconds from now', 1405, YSConfirmationPolicy::scheduled_at( 'ys_shopline_credit', 1, 1000, 1400 ) );
 	YS_Assert::eq( 'review stage has no scheduled timestamp', null, YSConfirmationPolicy::scheduled_at( 'ys_shopline_credit', 7, 1000, 1100 ) );
+	$delays = YSConfirmationPolicy::query_delays( 'ys_shopline_credit' );
+	YS_Assert::eq( 'a query before its time does not use up a stage', 1, YSConfirmationPolicy::next_stage( $delays, 1, 299 ) );
+	YS_Assert::eq( 'a stage is over once its time has come', 2, YSConfirmationPolicy::next_stage( $delays, 1, 300 ) );
+	YS_Assert::eq( 'a late query skips the stages that are already over', 5, YSConfirmationPolicy::next_stage( $delays, 0, 7200 ) );
+	YS_Assert::eq( 'a stage never goes back', 4, YSConfirmationPolicy::next_stage( $delays, 4, 0 ) );
+	YS_Assert::eq( 'manual review starts only when the last stage is over', array( 6, 7 ), array( YSConfirmationPolicy::next_stage( $delays, 6, 21599 ), YSConfirmationPolicy::next_stage( $delays, 6, 21600 ) ) );
 	YS_Assert::eq( 'elapsed 15 minutes is never terminal', false, YSConfirmationPolicy::elapsed_time_is_terminal( 900 ) );
 }

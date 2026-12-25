@@ -524,6 +524,7 @@ function ys_run_refund_reconciliation_contract(): void {
 	$bounded_attempt = $bounded->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA );
 	\YSShoplinePayment::$test_api = $bounded_api;
 	$queries_before_stage = $bounded_api->query_calls;
+	$GLOBALS['ys_test_doing_action'] = YSRefundReconciliation::SCHEDULE_HOOK;
 	YSRefundReconciliation::reconcile( 9201, (string) $bounded_attempt['refund_reference'], 0 );
 	$stage_one = $bounded->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA );
 	YS_Assert::eq( 'first scheduled in-flight query advances to stage one', 1, $stage_one['stage'] ?? -1 );
@@ -543,6 +544,23 @@ function ys_run_refund_reconciliation_contract(): void {
 	// 節奏 30s/1m/3m/5m/10m/1h/6h：前段密集讓多數退款在商家還在後台時就收斂，
 	// 末點 6h 與付款端卡類觀察窗一致，給足通路收斂空間才進人工。
 	YS_Assert::eq( 'seven cumulative reconciliation jobs are scheduled', 7, count( $GLOBALS['ys_test_scheduled_actions'] ) );
+
+	// 每小時同步也會查詢，但不能用掉一個階段；轉人工以後也不能每小時再寫一則備註。
+	$GLOBALS['ys_test_doing_action'] = '';
+	$notes_after_review = count( $bounded->notes );
+	$bounded_api->query_responses = array_fill( 0, 9, ys_refund_response( 'PROCESSING' ) );
+	YSRefundReconciliation::reconcile( 9201, (string) $bounded_attempt['refund_reference'], (int) $bounded->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA )['stage'] );
+	YSRefundReconciliation::reconcile( 9201, (string) $bounded_attempt['refund_reference'], (int) $bounded->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA )['stage'] );
+	YS_Assert::eq( 'manual review note is written once', $notes_after_review, count( $bounded->notes ) );
+	$hourly = array_merge( $bounded->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ), array( 'stage' => 5, 'started_at' => time() - 2400 ) );
+	$bounded->meta[ YSOrderMeta::REFUND_CONFIRMATION_DATA ] = $hourly;
+	unset( $bounded->meta[ YSOrderMeta::REFUND_REVIEW ] );
+	$GLOBALS['ys_test_scheduled_actions'] = array();
+	YSRefundReconciliation::reconcile( 9201, (string) $bounded_attempt['refund_reference'], 5 );
+	YSRefundReconciliation::reconcile( 9201, (string) $bounded_attempt['refund_reference'], 5 );
+	YS_Assert::eq( 'hourly sync does not use up a stage', array( 5, 1, '' ), array(
+		$bounded->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA )['stage'] ?? -1, count( $GLOBALS['ys_test_scheduled_actions'] ), $bounded->get_meta( YSOrderMeta::REFUND_REVIEW ),
+	) );
 
 	echo "== Refund reconciliation: confirmed API rejection ==\n";
 

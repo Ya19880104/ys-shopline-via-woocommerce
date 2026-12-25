@@ -92,6 +92,22 @@ final class YSConfirmationPolicy {
     }
 
     /**
+     * 下一次查詢在第幾階段：照開始後經過的時間算，只會往後。
+     *
+     * 每小時同步、顧客重新整理完成頁也會查詢；照查詢次數算的話，會比時間表更早轉人工。
+     *
+     * @param int[] $delays 各階段從開始算起的秒數。
+     */
+    public static function next_stage( array $delays, int $stage, int $elapsed ): int {
+        foreach ( $delays as $index => $delay ) {
+            if ( $elapsed >= $delay ) {
+                $stage = max( $stage, $index + 1 );
+            }
+        }
+        return $stage;
+    }
+
+    /**
      * A stage beyond the configured polling window requires manual review.
      */
     public static function is_review_stage( string $gateway_id, int $stage ): bool {
