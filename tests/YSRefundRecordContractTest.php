@@ -258,6 +258,24 @@ function ys_run_refund_record_contract(): void {
 		YS_Assert::eq( "$code: the notice ends it", array( true, 1, '' ), array( YSRefundReconciliation::handle_webhook( $order, $notice, 'trade.refund.succeeded' ), count( $order->refunds ), ys_refund_record_attempt( $order ) ) );
 	}
 
+	// 重送時被擋在門外（金鑰、權限、網址），不代表第一次沒有成立；SHOPLINE 針對這筆退款的答覆才算數。
+	foreach ( array(
+		array( '2005', 400, true ),
+		array( 'ACCESS_DENIED', 400, true ),
+		array( 'api_error', 403, true ),
+		array( '1014', 400, false ),
+		array( '4707', 400, false ),
+	) as list( $code, $http_status, $stays ) ) {
+		foreach ( array( 'job', 'shop' ) as $who ) {
+			list( $order, $api ) = ys_refund_record_fixture();
+			$api->create_responses = array( new WP_Error( 'http_request_failed', 'Operation timed out' ), new WP_Error( $code, 'Refused', array( 'http_status' => $http_status ) ) );
+			ys_refund_record_press( $order, $api );
+			$order->refunds = array();
+			'job' === $who ? YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 ) : ys_refund_record_press( $order, $api );
+			YS_Assert::eq( "unknown refund, then $code for the $who: " . ( $stays ? 'stays open' : 'can be started again' ), $stays ? '9201_refund_1 UNKNOWN' : '', ys_refund_record_attempt( $order ) );
+		}
+	}
+
 	list( $order, $api ) = ys_refund_record_fixture();
 	$api->create_responses = array_fill( 0, 9, new WP_Error( 'http_request_failed', 'Operation timed out' ) );
 	ys_refund_record_press( $order, $api );

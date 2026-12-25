@@ -227,7 +227,7 @@ final class YSRefundReconciliation {
                     : $api->create_refund( self::request_from_attempt( $attempt ), (string) $attempt['idempotent_key'] );
 
                 if ( is_wp_error( $response ) ) {
-                    if ( '' === $refund_order_id && ! self::is_transport_unknown( $response ) ) {
+                    if ( '' === $refund_order_id && ! self::is_transport_unknown( $response, true ) ) {
                         self::reject_create_error( $order, $attempt, $response );
                         return;
                     }
@@ -696,7 +696,7 @@ final class YSRefundReconciliation {
         }
 
         if ( is_wp_error( $response ) ) {
-            if ( '' === $refund_order_id && ! self::is_transport_unknown( $response ) ) {
+            if ( '' === $refund_order_id && ! self::is_transport_unknown( $response, true ) ) {
                 return self::reject_create_error( $order, $attempt, $response );
             }
             $attempt['last_status'] = 'UNKNOWN';
@@ -1118,7 +1118,8 @@ final class YSRefundReconciliation {
         $order->save();
     }
 
-    private static function is_transport_unknown( \WP_Error $error ): bool {
+    /** @param bool $sent_before 這筆退款先前送過、結果不明，這次是重送。 */
+    private static function is_transport_unknown( \WP_Error $error, bool $sent_before = false ): bool {
         $data        = $error->get_error_data();
         $http_status = is_array( $data ) ? (int) ( $data['http_status'] ?? 0 ) : 0;
         $code        = (string) $error->get_error_code();
@@ -1126,6 +1127,10 @@ final class YSRefundReconciliation {
         // 1001／1013：SHOPLINE 已經有這個參考編號的退款。沙盒實測，帶相同的 idempotentKey 再送一次也是回
         // 1001，不會回原本那一筆。當成「沒有成功」而解除鎖定，店家再按就會多退一次；要等通知或人工核對。
         if ( in_array( $code, array( '1001', '1013' ), true ) ) {
+            return true;
+        }
+        // 重送時被擋在門外（2xxx 與文字代碼：金鑰、權限、網址），不代表先前那一次沒有成立。
+        if ( $sent_before && ! preg_match( '/^[134]\d{3}$/', $code ) ) {
             return true;
         }
 
