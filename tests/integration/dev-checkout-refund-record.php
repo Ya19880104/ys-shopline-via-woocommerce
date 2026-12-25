@@ -105,6 +105,9 @@ if (is_array($step)) {
     }
     $order_id = (int) $step['order'];
     $result   = [];
+    $break    = static fn() => null;
+    $next     = $step['then'] ?? null;
+    perform:
     switch ($step['do']) {
         case 'refund':
             // meanwhile：WooCommerce 走到某個掛鉤時，另一個程序正好在處理同一筆退款。
@@ -118,11 +121,15 @@ if (is_array($step)) {
             // break：別的外掛在這個掛鉤丟出例外。
             if (isset($step['break'])) {
                 [$hook, $class] = $step['break'];
-                add_action($hook, static function ($id) use ($hook, $class): void {
+                $break = static function ($id) use ($hook, $class): void {
+                    if ('woocommerce_order_refunded' === $hook) {
+                        wc_get_order($id)->get_total_refunded();
+                    }
                     if ('woocommerce_order_note_added' !== $hook || str_contains((string) get_comment($id)->comment_content, '退款編號')) {
                         throw new $class('Another plugin broke in ' . $hook);
                     }
-                }, 20);
+                };
+                add_action($hook, $break, 20);
             }
             $item = array_key_first(wc_get_order($order_id)->get_items());
             try {
@@ -171,6 +178,13 @@ if (is_array($step)) {
         case 'recheck':
             $result = YSRefundReconciliation::manual_recheck($order_id);
             break;
+    }
+    // then：在同一個程序接著做，物件快取還在，等於有持久快取（如 Redis）的網站的下一個請求。
+    if ($next) {
+        remove_action($step['break'][0], $break, 20);
+        YSRefundReconciliation::release_held_lock();
+        [$step, $next] = [$next, null];
+        goto perform;
     }
     WP_CLI::log('STEP=' . wp_json_encode($result));
     return;
@@ -379,6 +393,15 @@ $scenarios = [
         $run(['do' => 'schedule', 'order' => $id]);
         $same('full refund is restored', $state(300, 300, 1, false, 10), $look($id));
         $same('full refund leaves the order refunded', 'refunded', wc_get_order($id)->get_status());
+    },
+    'cached' => static function () use ($start, $run, $look, $same, $state, $broken): void {
+        $id = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 150, 'break' => $broken, 'then' => ['do' => 'refund', 'amount' => 150]]);
+        $same('persistent cache: pressing again restores the record', $state(150, 150, 1, false, 8), $look($id));
+        $same('persistent cache: half a refund is not taken for a full one', 'processing', wc_get_order($id)->get_status());
+        $id = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 300, 'break' => $broken, 'then' => ['do' => 'schedule']]);
+        $same('persistent cache: scheduled job restores a full refund', $state(300, 300, 1, false, 10), $look($id));
     },
     'note' => static function () use ($start, $run, $look, $same, $state): void {
         $id = $start();

@@ -88,6 +88,19 @@ function ys_run_refund_record_contract(): void {
 	YS_Assert::eq( 'missing record stays known', '9201_refund_1 SUCCEEDED', ys_refund_record_attempt( $order ) );
 	YS_Assert::eq( 'refusal plans the repair', 1, count( $GLOBALS['ys_test_scheduled_actions'] ) );
 
+	echo "== Refund record: the refunded total never comes from a stale cache ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api, 300.0 );
+	$order->refunds = array();
+	$GLOBALS['ys_test_stale_refund_total'] = true;
+	YSRefundReconciliation::release_held_lock();
+	YS_Assert::eq( 'end of the request forgets the deleted record', false, $GLOBALS['ys_test_stale_refund_total'] );
+	$GLOBALS['ys_test_stale_refund_total'] = true;
+	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
+	YS_Assert::eq( 'repair does not trust a stale refunded total', array( 1, '' ), array( count( $order->refunds ), ys_refund_record_attempt( $order ) ) );
+	$GLOBALS['ys_test_stale_refund_total'] = false;
+
 	echo "== Refund record: record kept although Woo did not finish ==\n";
 
 	list( $order, $api ) = ys_refund_record_fixture();

@@ -8,6 +8,7 @@
 declare(strict_types=1);
 
 use YangSheep\ShoplinePayment\Handlers\YSPaymentConfirmation;
+use YangSheep\ShoplinePayment\Handlers\YSStatusManager;
 
 if (!defined('WP_CLI') || !WP_CLI || 'dev-checkout.wppro.cloud' !== wp_parse_url(home_url(), PHP_URL_HOST)
     || !current_user_can('manage_woocommerce') || true !== apply_filters('pre_wp_mail', null, [])
@@ -60,7 +61,13 @@ try {
     foreach (array_keys($jobs($orders[0])) as $action_id) {
         ActionScheduler::runner()->process_action($action_id, 'ys-slp-test');
     }
-    $same('next stage is planned from inside the running job', [1], array_map(static fn($action): int => (int) $action->get_args()[2], array_values($jobs($orders[0]))));
+    $stages = static fn(int $id): array => array_map(static fn($action): int => (int) $action->get_args()[2], array_values($jobs($id)));
+    $same('next stage is planned from inside the running job', [1], $stages($orders[0]));
+    $notes = count(wc_get_order_notes(['order_id' => $orders[0]]));
+    foreach ([1, 2, 3] as $time) {
+        (new YSStatusManager())->sync_payment_status(wc_get_order($orders[0]));
+    }
+    $same('hourly sync neither uses up a stage nor adds notes', [[1], 0], [$stages($orders[0]), count(wc_get_order_notes(['order_id' => $orders[0]])) - $notes]);
 } finally {
     foreach ($orders as $id) {
         foreach (['pending', 'complete', 'canceled', 'failed'] as $status) {

@@ -629,7 +629,10 @@ final class YSPaymentConfirmation {
             'currency'        => $currency,
             'reason'          => (string) ( $overrides['reason'] ?? YSConfirmationPolicy::reason_for( $remote_status, $gateway ) ),
             'remote_status'   => strtoupper( trim( $remote_status ) ) ?: 'UNKNOWN',
-            'started_at'      => $same_attempt ? (int) ( $current['started_at'] ?? time() ) : (int) ( $overrides['started_at'] ?? $request['started_at'] ?? time() ),
+            // 觀察時間從進入確認算起：ATM 可能在送出付款請求幾天後才開始處理。第一次查詢仍然馬上排。
+            'started_at'      => $same_attempt
+                ? (int) ( $current['started_at'] ?? time() )
+                : max( (int) ( $overrides['started_at'] ?? $request['started_at'] ?? time() ), time() - (int) YSConfirmationPolicy::delay_for_stage( $gateway, 0 ) ),
             'stage'           => $same_attempt ? (int) ( $current['stage'] ?? 0 ) : (int) ( $overrides['stage'] ?? 0 ),
         );
 

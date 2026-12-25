@@ -939,6 +939,7 @@ final class YSRefundReconciliation {
             'restock_items'  => ! empty( $snapshot['restock_items'] ),
         );
 
+        self::forget_refunded_total();
         self::$local_creation_context = array(
             'order_id'  => $order->get_id(),
             'reference' => $reference,
@@ -1207,9 +1208,18 @@ final class YSRefundReconciliation {
         global $wpdb;
 
         if ( '' !== self::$held_lock && $wpdb ) {
+            self::forget_refunded_total();
             $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', self::$held_lock ) );
         }
         self::$held_lock = '';
+    }
+
+    /**
+     * WooCommerce 刪除退款時不清「已退總額」的快取。有持久快取（如 Redis）的網站，之後的請求會把
+     * 已經刪掉的那筆算進去：全額退款補不回來，退一半會被當成全額退款。
+     */
+    private static function forget_refunded_total(): void {
+        \WC_Cache_Helper::invalidate_cache_group( 'orders' );
     }
 
     /**

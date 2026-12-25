@@ -335,6 +335,17 @@ function ys_run_payment_confirmation_contract(): void {
     YSPaymentConfirmation::reconcile( 9601, '9601_2', 0 );
     YS_Assert::eq( 'next stage is planned while the current job is still running', array( 9601, '9601_2', 1 ), end( $GLOBALS['ys_test_scheduled_actions'] )['args'] );
 
+    // ATM 可能在送出付款請求幾天後才開始處理：觀察時間從進入確認算起，不能查一次就轉人工。
+    $late = new YS_Confirmation_Test_Order();
+    $late->meta[ YSOrderMeta::PAYMENT_ATTEMPT_DATA ] = array( 'reference' => '9601_1', 'gateway' => 'ys_shopline_credit', 'shopline_method' => 'CreditCard', 'amount' => 10000, 'currency' => 'TWD', 'started_at' => time() - 172800 );
+    $late->meta[ YSOrderMeta::TRADE_ORDER_ID ] = 'trade-confirm-1';
+    $GLOBALS['ys_test_order'] = $late;
+    $GLOBALS['ys_test_scheduled_actions'] = array();
+    YSPaymentConfirmation::enter_from_order( $late, 'PROCESSING', array(), 'webhook_processing' );
+    YS_Assert::is_true( 'late confirmation is queried at once', abs( ( $GLOBALS['ys_test_scheduled_actions'][0]['timestamp'] ?? 0 ) - time() - 5 ) <= 1 );
+    YSPaymentConfirmation::reconcile( 9601, '9601_1', 0 );
+    YS_Assert::eq( 'late confirmation is watched from the moment it starts', array( 1, '' ), array( $late->get_meta( YSOrderMeta::CONFIRMATION_DATA )['stage'] ?? -1, $late->get_meta( YSOrderMeta::CONFIRMATION_REVIEW ) ) );
+
     // 每小時同步與顧客重新整理完成頁也會查詢，但不能用掉一個階段，否則會提早轉人工。
     $GLOBALS['ys_test_doing_action']      = '';
     $GLOBALS['ys_test_scheduled_actions'] = array();

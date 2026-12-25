@@ -362,6 +362,9 @@ if ( ! class_exists( 'YS_Test_Refund_Object' ) ) {
 if ( ! function_exists( 'wc_create_refund' ) ) {
 	function wc_create_refund( array $args = array() ) {
 		$GLOBALS['ys_test_refund_creations'][] = $args;
+		if ( $GLOBALS['ys_test_stale_refund_total'] ) {
+			return new WP_Error( 'error', 'Invalid refund amount.' );
+		}
 		if ( $GLOBALS['ys_test_refund_creation_result'] instanceof Throwable ) {
 			throw $GLOBALS['ys_test_refund_creation_result'];
 		}
@@ -378,6 +381,16 @@ if ( ! function_exists( 'wc_create_refund' ) ) {
 			$GLOBALS['ys_test_order']->refunds[] = $refund;
 		}
 		return $refund;
+	}
+}
+
+// WooCommerce 刪除退款時不清「已退總額」的快取；持久快取會把已經刪掉的那筆算進去。
+$GLOBALS['ys_test_stale_refund_total'] = false;
+if ( ! class_exists( 'WC_Cache_Helper' ) ) {
+	class WC_Cache_Helper {
+		public static function invalidate_cache_group( $group ): void {
+			$GLOBALS['ys_test_stale_refund_total'] = 'orders' === $group ? false : $GLOBALS['ys_test_stale_refund_total'];
+		}
 	}
 }
 
