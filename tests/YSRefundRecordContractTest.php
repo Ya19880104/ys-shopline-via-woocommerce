@@ -236,6 +236,66 @@ function ys_run_refund_record_contract(): void {
 	YS_Assert::eq( 'button restores the record once the plugin works', array( 'succeeded', 1 ), array( $repaired['state'], count( $order->refunds ) ) );
 	YS_Assert::eq( 'nothing is left open', array( '', '' ), array( ys_refund_record_attempt( $order ), $order->get_meta( YSOrderMeta::REFUND_REVIEW ) ) );
 
+	echo "== Refund record: SHOPLINE has the refund, its answer never arrived ==\n";
+
+	$notice = ys_refund_response( 'SUCCEEDED' );
+	foreach ( array( '1001', '1013' ) as $code ) {
+		// 沙盒實測：同一個參考編號再送一次，SHOPLINE 回 HTTP 400 與 1001，不會回原本那一筆。
+		$exists = new WP_Error( $code, 'Order exsit', array( 'http_status' => 400 ) );
+		list( $order, $api ) = ys_refund_record_fixture();
+		$api->create_responses = array( new WP_Error( 'http_request_failed', 'Operation timed out' ), $exists, $exists );
+		ys_refund_record_press( $order, $api ); // PHP 在這裡被中斷：暫存紀錄還留在訂單上。
+		YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
+		YS_Assert::eq( "$code: the refund stays open", '9201_refund_1 UNKNOWN', ys_refund_record_attempt( $order ) );
+		YS_Assert::eq( "$code: the unfinished record is removed", array(), $order->refunds );
+		list( $result ) = ys_refund_record_press( $order, $api );
+		YS_Assert::eq( "$code: pressing again starts no second refund", array( 'ys_shopline_refund_pending', '9201_refund_1 UNKNOWN' ), array( ys_refund_error_code( $result ), ys_refund_record_attempt( $order ) ) );
+		$order->refunds = array();
+		YS_Assert::eq( "$code: the button cannot ask without a number", array( 'pending', 0 ), array( YSRefundReconciliation::manual_recheck( 9201 )['state'], $api->query_calls ) );
+		foreach ( array( 'refundOrderId' => '', 'referenceOrderId' => '9201_refund_2', 'tradeOrderId' => 'trade-other', 'amount' => array( 'value' => 9999, 'currency' => 'TWD' ) ) as $field => $value ) {
+			YS_Assert::eq( "$code: a notice with another $field is not taken for it", array( false, '9201_refund_1 UNKNOWN' ), array( YSRefundReconciliation::handle_webhook( $order, array_merge( $notice, array( $field => $value ) ), 'trade.refund.succeeded' ), ys_refund_record_attempt( $order ) ) );
+		}
+		YS_Assert::eq( "$code: the notice ends it", array( true, 1, '' ), array( YSRefundReconciliation::handle_webhook( $order, $notice, 'trade.refund.succeeded' ), count( $order->refunds ), ys_refund_record_attempt( $order ) ) );
+	}
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$api->create_responses = array_fill( 0, 9, new WP_Error( 'http_request_failed', 'Operation timed out' ) );
+	ys_refund_record_press( $order, $api );
+	$GLOBALS['ys_test_doing_action'] = YSRefundReconciliation::SCHEDULE_HOOK;
+	foreach ( range( 0, 6 ) as $stage ) {
+		YSRefundReconciliation::reconcile( 9201, '9201_refund_1', $stage );
+	}
+	$GLOBALS['ys_test_doing_action'] = '';
+	YS_Assert::eq( 'SHOPLINE never answers: the shop has to check after the last job', array( 8, 'remote_status_unresolved' ), array( $api->create_calls, $order->get_meta( YSOrderMeta::REFUND_REVIEW )['type'] ?? '' ) );
+	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 7 );
+	YS_Assert::eq( 'while the shop is checking, the hourly check sends no refund', 8, $api->create_calls );
+	YS_Assert::eq( 'a late notice still ends it', array( true, '', '' ), array( YSRefundReconciliation::handle_webhook( $order, $notice, 'trade.refund.succeeded' ), ys_refund_record_attempt( $order ), $order->get_meta( YSOrderMeta::REFUND_REVIEW ) ) );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$api->create_responses = array_fill( 0, 3, array( 'amount' => array( 'value' => 9999, 'currency' => 'TWD' ) ) );
+	ys_refund_record_press( $order, $api );
+	$order->refunds = array();
+	$notes          = count( $order->notes );
+	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
+	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
+	YS_Assert::eq( 'answer with another amount: the note is written once', array( 'remote_envelope_mismatch', $notes ), array( $order->get_meta( YSOrderMeta::REFUND_REVIEW )['type'] ?? '', count( $order->notes ) ) );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$api->create_responses = array( new WP_Error( 'http_request_failed', 'Operation timed out' ) );
+	ys_refund_record_press( $order, $api );
+	YSRefundReconciliation::release_held_lock();
+	$GLOBALS['wpdb']->lock_available = false;
+	$asked_again = false;
+	try {
+		YSRefundReconciliation::handle_webhook( $order, $notice, 'trade.refund.succeeded' );
+	} catch ( RuntimeException $error ) {
+		$asked_again = true;
+	}
+	YS_Assert::eq( 'notice while the order is locked: SHOPLINE has to send it again', array( true, '9201_refund_1 UNKNOWN' ), array( $asked_again, ys_refund_record_attempt( $order ) ) );
+	$GLOBALS['wpdb']->lock_available = true;
+	YSRefundReconciliation::handle_webhook( $order, array_merge( $notice, array( 'status' => 'FAILED' ) ), 'trade.refund.failed' );
+	YS_Assert::eq( 'notice of a failed refund removes the unfinished record too', array( array(), '' ), array( $order->refunds, ys_refund_record_attempt( $order ) ) );
+
 	echo "== Refund record: the safety net never harms the refund ==\n";
 
 	list( $order, $api ) = ys_refund_record_fixture();

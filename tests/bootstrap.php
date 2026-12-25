@@ -360,6 +360,12 @@ if ( ! class_exists( 'YS_Test_Refund_Object' ) ) {
 		public function save(): void {
 			$this->save_count++;
 		}
+
+		public function delete( bool $force_delete = false ): bool {
+			$order          = $GLOBALS['ys_test_order'];
+			$order->refunds = array_values( array_filter( $order->refunds, fn( $refund ): bool => $refund !== $this ) );
+			return true;
+		}
 	}
 }
 

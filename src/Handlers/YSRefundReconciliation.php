@@ -193,7 +193,7 @@ final class YSRefundReconciliation {
         $result = self::with_lock(
             $order_id,
             static function () use ( $order_id, $reference, $stage ): void {
-                $order = wc_get_order( $order_id );
+                $order = self::read_locked_order( $order_id );
                 if ( ! $order instanceof \WC_Order ) {
                     return;
                 }
@@ -209,6 +209,12 @@ final class YSRefundReconciliation {
                     self::create_local_refund( $order, $attempt, 'scheduled_retry' );
                     return;
                 }
+                self::drop_unfinished_refund( $order, $attempt );
+
+                $refund_order_id = (string) ( $attempt['refund_order_id'] ?? '' );
+                if ( '' === $refund_order_id && ! array_key_exists( $stage, self::SCHEDULE_DELAYS ) ) {
+                    return; // 已轉人工：店家可能正在 SHOPLINE 後台自己退款，不再自動送出，只等通知。
+                }
 
                 $api = \YSShoplinePayment::get_api();
                 if ( ! $api ) {
@@ -216,7 +222,6 @@ final class YSRefundReconciliation {
                     return;
                 }
 
-                $refund_order_id = (string) ( $attempt['refund_order_id'] ?? '' );
                 $response = '' !== $refund_order_id
                     ? $api->query_refund( $refund_order_id )
                     : $api->create_refund( self::request_from_attempt( $attempt ), (string) $attempt['idempotent_key'] );
@@ -277,12 +282,15 @@ final class YSRefundReconciliation {
     /**
      * Converge one signed refund webhook only when its complete envelope matches
      * the active order-scoped attempt.
+     *
+     * @throws \RuntimeException 拿不到鎖時。通知端點會回錯誤，SHOPLINE 才會再送一次；
+     *                           送出時沒收到回應的退款，編號只有通知裡有，不能漏掉。
      */
     public static function handle_webhook( \WC_Order $candidate, array $payload, string $event_type ): bool {
         $result = self::with_lock(
             $candidate->get_id(),
             static function () use ( $candidate, $payload, $event_type ): bool {
-                $order = wc_get_order( $candidate->get_id() );
+                $order = self::read_locked_order( $candidate->get_id() );
                 if ( ! $order instanceof \WC_Order ) {
                     return false;
                 }
@@ -314,6 +322,7 @@ final class YSRefundReconciliation {
                     return false;
                 }
 
+                self::drop_unfinished_refund( $order, $attempt );
                 $attempt = self::merge_response( $attempt, $payload );
                 if ( $is_success_event ) {
                     self::persist_attempt( $order, $attempt );
@@ -326,7 +335,10 @@ final class YSRefundReconciliation {
             }
         );
 
-        return true === $result;
+        if ( is_wp_error( $result ) ) {
+            throw new \RuntimeException( $result->get_error_message() );
+        }
+        return $result;
     }
 
     /** @return bool|\WP_Error */
@@ -356,8 +368,8 @@ final class YSRefundReconciliation {
         }
 
         // 等鎖的時候，排程或另一個人可能剛完成一筆退款；店家是看著舊的餘額按的，照送就會多退一次。
+        self::forget_cached_orders();
         $order->read_meta_data( true );
-        self::forget_refunded_total();
         $others = isset( $snapshot['refundable_before_request'] )
             ? \YSShoplinePayment::get_formatted_amount( (float) $snapshot['refundable_before_request'], $currency )
                 - \YSShoplinePayment::get_formatted_amount( (float) $order->get_remaining_refund_amount(), $currency )
@@ -489,6 +501,8 @@ final class YSRefundReconciliation {
             );
         }
 
+        // 先排好查詢再送出：送出途中 PHP 若被主機強制中斷，還有排程會收尾。
+        self::plan_ahead( $order, $attempt );
         $request = self::request_from_attempt( $attempt );
         $response = $api->create_refund( $request, $idempotent_key );
 
@@ -609,10 +623,13 @@ final class YSRefundReconciliation {
     }
 
     private static function webhook_matches_attempt( array $attempt, array $payload ): bool {
-        $amount = isset( $payload['amount'] ) && is_array( $payload['amount'] ) ? $payload['amount'] : array();
+        $amount   = isset( $payload['amount'] ) && is_array( $payload['amount'] ) ? $payload['amount'] : array();
+        $expected = (string) ( $attempt['refund_order_id'] ?? '' );
+        $received = (string) ( $payload['refundOrderId'] ?? '' );
 
-        return '' !== (string) ( $attempt['refund_order_id'] ?? '' )
-            && (string) $attempt['refund_order_id'] === (string) ( $payload['refundOrderId'] ?? '' )
+        // 送出時沒收到回應，就還不知道 SHOPLINE 的退款編號：這時由下面的參考編號、交易與金額認出它。
+        return '' !== $received
+            && ( '' === $expected || $expected === $received )
             && (string) $attempt['refund_reference'] === (string) ( $payload['referenceOrderId'] ?? '' )
             && (string) $attempt['trade_order_id'] === (string) ( $payload['tradeOrderId'] ?? '' )
             && (int) $attempt['amount'] === (int) ( $amount['value'] ?? -1 )
@@ -638,6 +655,7 @@ final class YSRefundReconciliation {
         $attempt['last_status'] = 'UNKNOWN';
         $attempt['local_state'] = 'manual_review';
         $attempt['observed_refund_order_id'] = (string) ( $body['refundOrderId'] ?? '' );
+        $already_recorded = self::has_review( $order, $attempt, 'remote_envelope_mismatch' );
         $order->update_meta_data( YSOrderMeta::REFUND_CONFIRMATION_DATA, $attempt );
         $order->update_meta_data(
             YSOrderMeta::REFUND_REVIEW,
@@ -651,9 +669,11 @@ final class YSRefundReconciliation {
                 'ts'                          => time(),
             )
         );
-        $order->add_order_note(
-            __( '🔴 SHOPLINE 退款回應與本次訂單退款資料不符（退款編號／參考編號／交易／金額／幣別至少一項不一致）。WooCommerce 未建立退款，請至 SHOPLINE 後台人工核對。', 'ys-shopline-via-woocommerce' )
-        );
+        if ( ! $already_recorded ) {
+            $order->add_order_note(
+                __( '🔴 SHOPLINE 退款回應與本次訂單退款資料不符（退款編號／參考編號／交易／金額／幣別至少一項不一致）。WooCommerce 未建立退款，請至 SHOPLINE 後台人工核對。', 'ys-shopline-via-woocommerce' )
+            );
+        }
         $order->save();
 
         return new \WP_Error(
@@ -754,11 +774,7 @@ final class YSRefundReconciliation {
         $attempt['restocked_before'] ??= self::restocked_quantities( $order, $attempt );
         self::persist_attempt( $order, $attempt );
 
-        $error = self::plan_job( $order->get_id(), $attempt );
-        if ( '' !== $error ) {
-            // 這次退款不受影響；每小時的檢查與店家再按一次退款，都還能補回紀錄。
-            YSLogger::warning( 'Refund record check could not be scheduled', array( 'order_id' => $order->get_id(), 'error' => $error ) );
-        }
+        self::plan_ahead( $order, $attempt );
 
         // 備註放最後：別的外掛在備註掛鉤出錯時，記號與排程都已經存好。
         $order->add_order_note( $note );
@@ -831,6 +847,14 @@ final class YSRefundReconciliation {
         $error = self::plan_job( $order->get_id(), $attempt, $force, $minimum_delay );
         if ( '' !== $error ) {
             self::mark_schedule_failure( $order, $attempt, $error );
+        }
+    }
+
+    /** 事情還沒走完就先排好的查詢。排不進去不影響這次退款：每小時的檢查與店家再按一次退款，都還能收尾。 */
+    private static function plan_ahead( \WC_Order $order, array $attempt ): void {
+        $error = self::plan_job( $order->get_id(), $attempt );
+        if ( '' !== $error ) {
+            YSLogger::warning( 'Refund check could not be scheduled', array( 'order_id' => $order->get_id(), 'error' => $error ) );
         }
     }
 
@@ -971,7 +995,7 @@ final class YSRefundReconciliation {
             'restock_items'  => ! empty( $snapshot['restock_items'] ),
         );
 
-        self::forget_refunded_total();
+        self::forget_cached_orders();
         self::$local_creation_context = array(
             'order_id'  => $order->get_id(),
             'reference' => $reference,
@@ -1012,6 +1036,20 @@ final class YSRefundReconciliation {
             }
         }
         return null;
+    }
+
+    /**
+     * SHOPLINE 還沒確認成功，訂單上卻有這筆退款：PHP 在退款途中被強制中斷，WooCommerce 來不及刪掉暫存紀錄。
+     * 它沒有加回庫存、沒有改訂單狀態，留著會被當成正式紀錄。要先拿到鎖才能呼叫：進行中的退款還握著鎖。
+     */
+    private static function drop_unfinished_refund( \WC_Order $order, array $attempt ): void {
+        $unfinished = YSRefundStatus::is_succeeded( (string) ( $attempt['last_status'] ?? '' ) )
+            ? null
+            : self::find_local_refund( $order, (string) $attempt['refund_reference'] );
+        if ( null !== $unfinished ) {
+            $unfinished->delete( true );
+            self::forget_cached_orders();
+        }
     }
 
     private static function finish_local_success( \WC_Order $order, array $attempt, $refund, string $source ): void {
@@ -1085,6 +1123,12 @@ final class YSRefundReconciliation {
         $http_status = is_array( $data ) ? (int) ( $data['http_status'] ?? 0 ) : 0;
         $code        = (string) $error->get_error_code();
 
+        // 1001／1013：SHOPLINE 已經有這個參考編號的退款。沙盒實測，帶相同的 idempotentKey 再送一次也是回
+        // 1001，不會回原本那一筆。當成「沒有成功」而解除鎖定，店家再按就會多退一次；要等通知或人工核對。
+        if ( in_array( $code, array( '1001', '1013' ), true ) ) {
+            return true;
+        }
+
         if ( $http_status >= 400 && $http_status < 500 && ! in_array( $http_status, array( 408, 429 ), true ) ) {
             return false;
         }
@@ -1153,7 +1197,7 @@ final class YSRefundReconciliation {
         $result = self::with_lock(
             $order_id,
             static function () use ( $order_id ): array {
-                $order = wc_get_order( $order_id );
+                $order = self::read_locked_order( $order_id );
                 if ( ! $order instanceof \WC_Order ) {
                     return array( 'state' => 'error', 'message' => __( '找不到訂單。', 'ys-shopline-via-woocommerce' ) );
                 }
@@ -1168,6 +1212,7 @@ final class YSRefundReconciliation {
                     unset( $attempt['local_state'] );
                     return self::recheck_result( self::create_local_refund( $order, $attempt, 'manual_recheck' ) );
                 }
+                self::drop_unfinished_refund( $order, $attempt );
 
                 $api = \YSShoplinePayment::get_api();
                 if ( ! $api ) {
@@ -1176,7 +1221,7 @@ final class YSRefundReconciliation {
 
                 $refund_order_id = (string) ( $attempt['refund_order_id'] ?? '' );
                 if ( '' === $refund_order_id ) {
-                    return array( 'state' => 'pending', 'message' => __( '尚未取得 SHOPLINE 退款編號，排程會持續確認。', 'ys-shopline-via-woocommerce' ) );
+                    return array( 'state' => 'pending', 'message' => __( '還沒有收到 SHOPLINE 的退款編號，系統會繼續等 SHOPLINE 通知。若一直沒有結果，請到 SHOPLINE 後台核對，確認前請勿再次退款。', 'ys-shopline-via-woocommerce' ) );
                 }
 
                 $response = $api->query_refund( $refund_order_id );
@@ -1240,7 +1285,7 @@ final class YSRefundReconciliation {
         global $wpdb;
 
         if ( '' !== self::$held_lock && $wpdb ) {
-            self::forget_refunded_total();
+            self::forget_cached_orders();
             $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', self::$held_lock ) );
         }
         self::$held_lock = '';
@@ -1249,9 +1294,25 @@ final class YSRefundReconciliation {
     /**
      * WooCommerce 刪除退款時不清「已退總額」的快取。有持久快取（如 Redis）的網站，之後的請求會把
      * 已經刪掉的那筆算進去：全額退款補不回來，退一半會被當成全額退款。
+     * orders_meta 是 WooCommerce「訂單資料儲存快取」開啟時，訂單欄位的快取。
      */
-    private static function forget_refunded_total(): void {
+    private static function forget_cached_orders(): void {
         \WC_Cache_Helper::invalidate_cache_group( 'orders' );
+        \WC_Cache_Helper::invalidate_cache_group( 'orders_meta' );
+    }
+
+    /**
+     * 拿到鎖以後才讀訂單，而且不用快取：等鎖的時候，別的程序可能剛把同一筆退款收尾。
+     *
+     * @return \WC_Order|mixed
+     */
+    private static function read_locked_order( int $order_id ) {
+        self::forget_cached_orders();
+        $order = wc_get_order( $order_id );
+        if ( $order instanceof \WC_Order ) {
+            $order->read_meta_data( true );
+        }
+        return $order;
     }
 
     /**

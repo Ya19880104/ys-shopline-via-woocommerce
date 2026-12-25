@@ -87,6 +87,7 @@ final class YS_Refund_Test_Api {
 	public array $create_responses = array();
 	public array $query_responses = array();
 	public bool $attempt_existed_before_create = false;
+	public array $jobs_before_create = array();
 
 	public function __construct( private YS_Refund_Test_Order $order ) {}
 
@@ -94,6 +95,7 @@ final class YS_Refund_Test_Api {
 		$this->create_calls++;
 		$this->create_keys[] = $idempotent_key;
 		$this->attempt_existed_before_create = is_array( $this->order->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
+		$this->jobs_before_create[] = count( $GLOBALS['ys_test_scheduled_actions'] );
 
 		$response = array_shift( $this->create_responses );
 		if ( is_wp_error( $response ) ) {
@@ -219,6 +221,7 @@ function ys_run_refund_reconciliation_contract(): void {
 	YS_Assert::eq( 'in-flight refund returns WP_Error so Woo deletes temporary refund', true, is_wp_error( $result ) );
 	YS_Assert::eq( 'in-flight refund uses merchant-facing pending error code', 'ys_shopline_refund_pending', $result->get_error_code() );
 	YS_Assert::eq( 'attempt exists before remote create call', true, $api->attempt_existed_before_create );
+	YS_Assert::eq( 'a job is planned before the remote create call', array( 1 ), $api->jobs_before_create );
 	YS_Assert::eq( 'one remote refund is created', 1, $api->create_calls );
 	// v3.6.7 定案：同步階段只做「單次立即查詢」，不得 sleep／阻塞 admin request。
 	// 收斂的正確性只由排程／webhook 保證，故此處恆為 1 次。
@@ -578,7 +581,9 @@ function ys_run_refund_reconciliation_contract(): void {
 	$rejected_result = YSRefundReconciliation::process( $rejected, 100.0, 'Rejected', $rejected_api, 'ys_shopline_credit', 'CreditCard' );
 	YS_Assert::eq( 'confirmed HTTP 400 returns original business error', '1004', ys_refund_error_code( $rejected_result ) );
 	YS_Assert::eq( 'confirmed HTTP 400 clears active attempt', '', $rejected->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
-	YS_Assert::eq( 'confirmed HTTP 400 schedules no reconciliation', 0, count( $GLOBALS['ys_test_scheduled_actions'] ) );
+	\YSShoplinePayment::$test_api = $rejected_api;
+	YSRefundReconciliation::reconcile( ...$GLOBALS['ys_test_scheduled_actions'][0]['args'] );
+	YS_Assert::eq( 'confirmed HTTP 400: the job planned beforehand asks and sends nothing', array( 1, 1, 0 ), array( count( $GLOBALS['ys_test_scheduled_actions'] ), $rejected_api->create_calls, $rejected_api->query_calls ) );
 
 	$generic_rejected = ys_refund_test_order( 'ys_shopline_credit' );
 	ys_refund_capture();
@@ -586,7 +591,7 @@ function ys_run_refund_reconciliation_contract(): void {
 	$generic_rejected_api->create_responses[] = new WP_Error( 'api_error', 'Bad request', array( 'http_status' => 400 ) );
 	$generic_rejected_result = YSRefundReconciliation::process( $generic_rejected, 100.0, 'Rejected', $generic_rejected_api, 'ys_shopline_credit', 'CreditCard' );
 	YS_Assert::eq( 'generic API error with definitive HTTP 400 is not treated as transport unknown', 'api_error', ys_refund_error_code( $generic_rejected_result ) );
-	YS_Assert::eq( 'generic HTTP 400 schedules no reconciliation', 0, count( $GLOBALS['ys_test_scheduled_actions'] ) );
+	YS_Assert::eq( 'generic HTTP 400 clears active attempt', '', $generic_rejected->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
 
 	echo "== Refund reconciliation: scheduler durability ==\n";
 

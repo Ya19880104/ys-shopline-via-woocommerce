@@ -26,7 +26,7 @@ if (!defined('WP_CLI') || !WP_CLI || 'dev-checkout.wppro.cloud' !== wp_parse_url
 const YS_SLP_REFUND_MARKER = 'ys-slp-refund-record';
 const YS_SLP_REFUND_HOOK   = 'ys_shopline_reconcile_refund';
 
-/** 模擬的 SHOPLINE：記住退過哪幾筆；同一個 idempotentKey 只算一次。 */
+/** 模擬的 SHOPLINE：記住退過哪幾筆；同一個 referenceOrderId 再送一律回 1001（2026-12-25 沙盒實測，idempotentKey 相同也一樣）。 */
 $remote = static function (callable $change) {
     $handle = fopen((string) getenv('YS_SLP_STATE'), 'c+');
     flock($handle, LOCK_EX);
@@ -41,25 +41,21 @@ $remote = static function (callable $change) {
     return $result;
 };
 $respond = static function (int $code, array $body): array {
-    unset($body['key']);
     return ['headers' => [], 'response' => ['code' => $code, 'message' => ''], 'body' => (string) wp_json_encode($body), 'cookies' => []];
 };
 add_filter('pre_http_request', static function ($pre, $args, $url) use ($remote, $respond) {
     $data = json_decode((string) ($args['body'] ?? ''), true);
     return $remote(static function (array &$state) use ($args, $url, $data, $respond) {
         if (str_ends_with((string) wp_parse_url($url, PHP_URL_PATH), '/trade/refund/create')) {
-            $key = (string) ($args['headers']['idempotentKey'] ?? '');
-            foreach ($state['refunds'] as $refund) {
-                if ($key === $refund['key']) {
-                    return $respond(200, $refund);
-                }
+            if (in_array($data['referenceOrderId'], array_column($state['refunds'], 'referenceOrderId'), true)) {
+                return $respond(400, ['code' => '1001', 'msg' => 'Order exsit']);
             }
             $used = array_sum(array_map(static fn($refund) => 'FAILED' === $refund['status'] ? 0 : $refund['amount']['value'], $state['refunds']));
             if ($used + $data['amount']['value'] > $state['paid']) {
                 return $respond(400, ['code' => '1014', 'msg' => 'The refund failed due to exceeded the allowable refund amount.']);
             }
             $state['refunds'][] = [
-                'key' => $key, 'refundOrderId' => 'fake-' . $data['referenceOrderId'], 'referenceOrderId' => $data['referenceOrderId'],
+                'refundOrderId' => 'fake-' . $data['referenceOrderId'], 'referenceOrderId' => $data['referenceOrderId'],
                 'tradeOrderId' => $data['tradeOrderId'], 'amount' => $data['amount'], 'status' => $state['status'],
             ];
             return $respond(200, end($state['refunds']));
@@ -77,6 +73,10 @@ add_filter('pre_http_request', static function ($pre, $args, $url) use ($remote,
 }, PHP_INT_MAX, 3);
 add_filter('pre_option_woocommerce_allow_tracking', '__return_false');
 
+// WooCommerce 的實驗功能「訂單資料儲存快取」，只在測試程序裡開：YS_SLP_ORDER_CACHE=1 wp …
+if (getenv('YS_SLP_ORDER_CACHE')) {
+    add_filter('pre_option_woocommerce_hpos_datastore_caching_enabled', static fn(): string => 'yes');
+}
 $storage = Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ? 'hpos' : 'legacy';
 
 /** 在另一個 PHP 程序執行一個動作，回傳它的結果。 */
@@ -107,6 +107,17 @@ if (is_array($step)) {
     $result   = [];
     $break    = static fn() => null;
     $next     = $step['then'] ?? null;
+    // late：這個程序已經讀過訂單、正要拿鎖時，另一個程序先把同一筆退款收尾。
+    if (isset($step['late'])) {
+        wc_get_order($order_id)->get_meta(YSOrderMeta::REFUND_CONFIRMATION_DATA);
+        add_filter('query', static function ($query) use ($step, $run, &$result) {
+            if (str_contains($query, 'GET_LOCK') && !isset($result['late'])) {
+                $result['late'] = true;
+                $result['late'] = $run($step['late']);
+            }
+            return $query;
+        });
+    }
     perform:
     switch ($step['do']) {
         case 'refund':
@@ -131,6 +142,23 @@ if (is_array($step)) {
                 };
                 add_action($hook, $break, 20);
             }
+            // cut：[網址, 何時, 怎麼斷]。何時：1 = SHOPLINE 還沒收到，PHP_INT_MAX = 已經收到。
+            // 怎麼斷：kill = PHP 被主機強制中斷，lost = 等不到回應，notice = 等不到回應、通知卻先到了。
+            if (isset($step['cut'])) {
+                add_filter('pre_http_request', static function ($pre, $args, $url) use ($step, $order_id, $run, &$result) {
+                    if (!str_ends_with((string) wp_parse_url($url, PHP_URL_PATH), $step['cut'][0])) {
+                        return $pre;
+                    }
+                    if ('kill' === $step['cut'][2]) {
+                        WP_CLI::log('STEP={"error":"killed"}');
+                        posix_kill(getmypid(), SIGKILL);
+                    }
+                    if ('notice' === $step['cut'][2]) {
+                        $result['meanwhile'] = $run(['do' => 'webhook', 'order' => $order_id]);
+                    }
+                    return new WP_Error('http_request_failed', 'cURL error 28: Operation timed out');
+                }, $step['cut'][1], 3);
+            }
             $item = array_key_first(wc_get_order($order_id)->get_items());
             try {
                 $refund = wc_create_refund([
@@ -152,7 +180,6 @@ if (is_array($step)) {
                 $state['refunds'][$last]['status'] = 'SUCCEEDED';
                 return $state['refunds'][$last];
             });
-            unset($refund['key']);
             $body      = (string) wp_json_encode(['type' => 'trade.refund.succeeded', 'data' => $refund]);
             $timestamp = (string) (time() * 1000);
             $request   = new WP_REST_Request('POST', '/ys-shopline/v1/webhook');
@@ -176,7 +203,7 @@ if (is_array($step)) {
             }
             break;
         case 'recheck':
-            $result = YSRefundReconciliation::manual_recheck($order_id);
+            $result = YSRefundReconciliation::manual_recheck($order_id) + $result;
             break;
     }
     // then：在同一個程序接著做，物件快取還在，等於有持久快取（如 Redis）的網站的下一個請求。
@@ -269,6 +296,12 @@ $review = static function (int $order_id): string {
     $found = wc_get_order($order_id)->get_meta(YSOrderMeta::REFUND_REVIEW);
     return is_array($found) ? (string) $found['type'] : '';
 };
+/** 還在確認的那一筆：SHOPLINE 編號與金額。 */
+$open   = static function (int $order_id): string {
+    wp_cache_flush_runtime();
+    $found = wc_get_order($order_id)->get_meta(YSOrderMeta::REFUND_CONFIRMATION_DATA);
+    return is_array($found) ? $found['refund_order_id'] . ' ' . $found['amount'] / 100 : '';
+};
 $state  = static fn(int $sent, int $recorded, int $records, bool $waiting, int $stock): array => compact('sent', 'recorded', 'records', 'waiting', 'stock');
 $broken = ['woocommerce_order_refunded', 'Exception'];
 
@@ -336,7 +369,7 @@ $scenarios = [
         $id   = $start();
         $done = $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'break' => $broken,
             'meanwhile' => ['woocommerce_order_partially_refunded', ['do' => 'webhook', 'order' => $id]]]);
-        $same('notice arrives while WooCommerce is still working', 200, $done['meanwhile']['status'] ?? 0);
+        $same('notice arrives while WooCommerce is still working: SHOPLINE is asked to send it again', 400, $done['meanwhile']['status'] ?? 0);
         $same('early notice does not end the refund', $state(100, 0, 0, true, 8), $look($id));
         $run(['do' => 'refund', 'order' => $id, 'amount' => 100]);
         $same('early notice: pressing again sends no money', $state(100, 100, 1, false, 8), $look($id));
@@ -345,7 +378,7 @@ $scenarios = [
         $id   = $start('PROCESSING');
         $done = $run(['do' => 'refund', 'order' => $id, 'amount' => 100,
             'meanwhile' => ['woocommerce_pre_delete_order_refund', ['do' => 'webhook', 'order' => $id]]]);
-        $same('notice arrives while WooCommerce removes the temporary record', 200, $done['meanwhile']['status'] ?? 0);
+        $same('notice arrives while WooCommerce removes the temporary record: SHOPLINE is asked to send it again', 400, $done['meanwhile']['status'] ?? 0);
         $same('temporary record is not taken for the real one', $state(100, 0, 0, true, 7), $look($id));
         $run(['do' => 'schedule', 'order' => $id]);
         $same('scheduled job records the refund', $state(100, 100, 1, false, 8), $look($id));
@@ -423,6 +456,79 @@ $scenarios = [
         $run(['do' => 'webhook', 'order' => $id]);
         $run(['do' => 'schedule', 'order' => $id]);
         $same('two different refunds, the first still open: only the first is sent and recorded', $state(50, 50, 1, false, 8), $look($id));
+    },
+    'lost' => static function () use ($start, $run, $look, $same, $state): void {
+        $create = '/trade/refund/create';
+        $id     = $start();
+        $same('answer lost: the shop is told to wait', true, str_contains($run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, PHP_INT_MAX, 'lost']])['error'], '正在等待'));
+        $run(['do' => 'schedule', 'order' => $id]);
+        $same('answer lost: SHOPLINE says it already has the refund, so it stays open', $state(100, 0, 0, true, 7), $look($id));
+        $same('answer lost: pressing again is refused', true, '' !== $run(['do' => 'refund', 'order' => $id, 'amount' => 100])['error']);
+        $same('answer lost: pressing again sends no money', $state(100, 0, 0, true, 7), $look($id));
+        $same('answer lost: the notice is accepted', 200, $run(['do' => 'webhook', 'order' => $id])['status']);
+        $same('answer lost: the notice records the refund', $state(100, 100, 1, false, 8), $look($id));
+        $same('answer lost: next refund succeeds', '', $run(['do' => 'refund', 'order' => $id, 'amount' => 100])['error']);
+        $same('answer lost: next refund is sent once', $state(200, 200, 2, false, 9), $look($id));
+        $id = $start();
+        $same('notice before the answer: SHOPLINE is asked to send it again', 400, $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, PHP_INT_MAX, 'notice']])['meanwhile']['status']);
+        $run(['do' => 'webhook', 'order' => $id]);
+        $same('notice before the answer: the second notice records the refund', $state(100, 100, 1, false, 8), $look($id));
+        $id = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, 1, 'lost']]);
+        $run(['do' => 'schedule', 'order' => $id]);
+        $same('SHOPLINE never got it: the job sends it once', $state(100, 100, 1, false, 8), $look($id));
+    },
+    'late' => static function () use ($start, $run, $look, $same, $state, $open): void {
+        $lost = ['/trade/refund/create', PHP_INT_MAX, 'lost'];
+        foreach (['webhook', 'recheck', 'schedule'] as $second) {
+            $id = $start('PROCESSING');
+            $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => $lost]);
+            $run(['do' => $second, 'order' => $id, 'late' => ['do' => 'webhook', 'order' => $id]]);
+            $same("$second gets the lock just after the notice has finished the refund: nothing is done twice", $state(100, 100, 1, false, 8), $look($id));
+        }
+        foreach ([50, 100] as $amount) {
+            $id   = $start('PROCESSING');
+            $done = $run(['do' => 'refund', 'order' => $id, 'amount' => $amount, 'late' => ['do' => 'refund', 'order' => $id, 'amount' => 100]]);
+            $same("refund of $amount gets the lock while another one of 100 is open: the shop is told so", true, str_contains($done['error'], '正在確認中'));
+            $same("refund of $amount gets the lock while another one of 100 is open: the open one keeps its number", "fake-{$id}_refund_1 100", $open($id));
+            $run(['do' => 'webhook', 'order' => $id]);
+            $same("refund of $amount gets the lock while another one of 100 is open: only the open one is sent and recorded", $state(100, 100, 1, false, 8), $look($id));
+        }
+    },
+    'killed' => static function () use ($start, $run, $look, $same, $state, $remote): void {
+        $create = '/trade/refund/create';
+        $id     = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, PHP_INT_MAX, 'kill']]);
+        $same('killed after sending: another refund is refused', true, str_contains($run(['do' => 'refund', 'order' => $id, 'amount' => 50])['error'], '正在確認中'));
+        $run(['do' => 'schedule', 'order' => $id]);
+        $same('killed after sending: the unfinished record is gone, the refund stays open', $state(100, 0, 0, true, 7), $look($id));
+        $run(['do' => 'webhook', 'order' => $id]);
+        $same('killed after sending: recorded once, stock is back', $state(100, 100, 1, false, 8), $look($id));
+        $id = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 300, 'cut' => [$create, PHP_INT_MAX, 'kill']]);
+        $run(['do' => 'webhook', 'order' => $id]);
+        $same('full refund killed after sending: recorded once, stock is back', $state(300, 300, 1, false, 10), $look($id));
+        $same('full refund killed after sending: order is refunded', 'refunded', wc_get_order($id)->get_status());
+        $id = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, 1, 'kill']]);
+        $same('killed before sending: a job is already planned', 1, $run(['do' => 'schedule', 'order' => $id])['ran']);
+        $same('killed before sending: the job sends it once', $state(100, 100, 1, false, 8), $look($id));
+        $id = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, 1, 'kill']]);
+        $remote(static function (array &$state): void {
+            $state['paid'] = 0;
+        });
+        $run(['do' => 'schedule', 'order' => $id]);
+        $same('killed before sending, then SHOPLINE refuses: nothing sent, nothing recorded', $state(0, 0, 0, false, 7), $look($id));
+        foreach (['webhook', 'recheck'] as $end) {
+            $id = $start('PROCESSING');
+            $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => ['/trade/refund/get', 1, 'kill']]);
+            $remote(static function (array &$state): void {
+                $state['refunds'][0]['status'] = 'SUCCEEDED';
+            });
+            $run(['do' => $end, 'order' => $id]);
+            $same("killed while asking for the result, ended by $end", $state(100, 100, 1, false, 8), $look($id));
+        }
     },
     'bnpl' => static function () use ($start, $run, $look, $same, $state): void {
         $id = $start('SUCCEEDED', 'ys_shopline_bnpl');

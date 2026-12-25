@@ -138,9 +138,9 @@ final class YSOrderPaymentAdmin {
 			return '';
 		}
 		if ( ! $confirmation_review && ! $refund_review && (int) $order->get_meta( YSOrderMeta::MANUAL_REVIEW_RESOLVED ) > 0 ) {
-			return '<span title="' . esc_attr__( 'SHOPLINE 付款審核已結案', 'ys-shopline-via-woocommerce' ) . '">✔️</span>';
+			return '<span title="' . esc_attr__( 'SHOPLINE 付款／退款審核已結案', 'ys-shopline-via-woocommerce' ) . '">✔️</span>';
 		}
-		return '<span style="color:#d63638;font-weight:bold" title="' . esc_attr__( 'SHOPLINE 付款需人工處理', 'ys-shopline-via-woocommerce' ) . '">🔴</span>';
+		return '<span style="color:#d63638;font-weight:bold" title="' . esc_attr__( 'SHOPLINE 付款／退款需人工處理', 'ys-shopline-via-woocommerce' ) . '">🔴</span>';
 	}
 
 	/**
@@ -270,6 +270,9 @@ final class YSOrderPaymentAdmin {
 					$messages[] = __( 'SHOPLINE 退款在自動查詢期限內仍無法確認，可能已退款但 WooCommerce 尚未入帳。請至 SHOPLINE 後台核對，確認前請勿再次退款。', 'ys-shopline-via-woocommerce' );
 					break;
 			}
+			if ( 'local_refund_creation_failed' !== (string) ( $review['type'] ?? '' ) ) {
+				$messages[] = __( '核對後，請在「訂單動作」選「標記 SHOPLINE 人工審核已結案」解除鎖定：SHOPLINE 沒有退款時，就能重新操作退款；SHOPLINE 已經退款時，請改用「手動退款」補上紀錄，不要再送一次。', 'ys-shopline-via-woocommerce' );
+			}
 		}
 
 		$manual_review_open = '' !== $flag && (int) $order->get_meta( YSOrderMeta::MANUAL_REVIEW_RESOLVED ) <= 0;
@@ -289,7 +292,7 @@ final class YSOrderPaymentAdmin {
 				$messages[] = __( '本訂單現行交易已付款，但有一筆「已棄用交易」事後也完成收款——屬重複收款。請對「已棄用交易」辦理退款。', 'ys-shopline-via-woocommerce' );
 				break;
 			}
-			$messages[] = __( '核對並處理帳務後，可於「訂單動作」選「標記 SHOPLINE 付款審核已結案」。', 'ys-shopline-via-woocommerce' );
+			$messages[] = __( '核對並處理帳務後，可於「訂單動作」選「標記 SHOPLINE 人工審核已結案」。', 'ys-shopline-via-woocommerce' );
 		}
 		$msg = implode( ' ', $messages );
 
