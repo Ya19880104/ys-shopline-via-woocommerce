@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace YangSheep\ShoplinePayment\Handlers;
 
+use YangSheep\ShoplinePayment\Utils\YSApiError;
 use YangSheep\ShoplinePayment\Utils\YSConfirmationPolicy;
 use YangSheep\ShoplinePayment\Utils\YSLogger;
 use YangSheep\ShoplinePayment\Utils\YSOrderMeta;
@@ -227,8 +228,8 @@ final class YSRefundReconciliation {
                     : $api->create_refund( self::request_from_attempt( $attempt ), (string) $attempt['idempotent_key'] );
 
                 if ( is_wp_error( $response ) ) {
-                    if ( '' === $refund_order_id && ! self::is_transport_unknown( $response, true ) ) {
-                        self::reject_create_error( $order, $attempt, $response );
+                    if ( '' === $refund_order_id && YSApiError::is_refund_refused( $response ) ) {
+                        self::review_refused_repeat( $order, $attempt, $response );
                         return;
                     }
                     $attempt['last_status'] = 'UNKNOWN';
@@ -507,7 +508,7 @@ final class YSRefundReconciliation {
         $response = $api->create_refund( $request, $idempotent_key );
 
         if ( is_wp_error( $response ) ) {
-            if ( ! self::is_transport_unknown( $response ) ) {
+            if ( YSApiError::is_refund_refused( $response ) ) {
                 return self::reject_create_error( $order, $attempt, $response );
             }
             $attempt['last_status'] = 'UNKNOWN';
@@ -686,6 +687,9 @@ final class YSRefundReconciliation {
     private static function resume_existing_attempt( \WC_Order $order, array $attempt, $api ) {
         $refund_order_id = (string) ( $attempt['refund_order_id'] ?? '' );
 
+        if ( '' === $refund_order_id && ! array_key_exists( (int) ( $attempt['stage'] ?? 0 ), self::SCHEDULE_DELAYS ) ) {
+            return self::review_error();
+        }
         if ( '' === $refund_order_id ) {
             $response = $api->create_refund(
                 self::request_from_attempt( $attempt ),
@@ -696,8 +700,8 @@ final class YSRefundReconciliation {
         }
 
         if ( is_wp_error( $response ) ) {
-            if ( '' === $refund_order_id && ! self::is_transport_unknown( $response, true ) ) {
-                return self::reject_create_error( $order, $attempt, $response );
+            if ( '' === $refund_order_id && YSApiError::is_refund_refused( $response ) ) {
+                return self::review_refused_repeat( $order, $attempt, $response );
             }
             $attempt['last_status'] = 'UNKNOWN';
             self::persist_attempt( $order, $attempt );
@@ -1118,31 +1122,30 @@ final class YSRefundReconciliation {
         $order->save();
     }
 
-    /** @param bool $sent_before 這筆退款先前送過、結果不明，這次是重送。 */
-    private static function is_transport_unknown( \WP_Error $error, bool $sent_before = false ): bool {
-        $data        = $error->get_error_data();
-        $http_status = is_array( $data ) ? (int) ( $data['http_status'] ?? 0 ) : 0;
-        $code        = (string) $error->get_error_code();
+    /**
+     * 重送被拒，不代表先前那一次沒有成立（餘額不足、狀態不符，正可能是先前那一次已經退了）：
+     * 不解除鎖定、不再自動重送，留下原因請店家核對。
+     */
+    private static function review_refused_repeat( \WC_Order $order, array $attempt, \WP_Error $error ): \WP_Error {
+        $order->add_order_note(
+            sprintf(
+                /* translators: 1: SHOPLINE error code, 2: SHOPLINE error message */
+                __( '再次向 SHOPLINE 確認退款時，SHOPLINE 回覆（%1$s）：%2$s', 'ys-shopline-via-woocommerce' ),
+                (string) $error->get_error_code(),
+                (string) $error->get_error_message()
+            )
+        );
+        $attempt['last_status'] = 'UNKNOWN';
+        $attempt['stage']       = count( self::SCHEDULE_DELAYS );
+        self::advance_or_review( $order, $attempt, 'query_unknown' );
+        return self::review_error();
+    }
 
-        // 1001／1013：SHOPLINE 已經有這個參考編號的退款。沙盒實測，帶相同的 idempotentKey 再送一次也是回
-        // 1001，不會回原本那一筆。當成「沒有成功」而解除鎖定，店家再按就會多退一次；要等通知或人工核對。
-        if ( in_array( $code, array( '1001', '1013' ), true ) ) {
-            return true;
-        }
-        // 重送時被擋在門外（2xxx 與文字代碼：金鑰、權限、網址），不代表先前那一次沒有成立。
-        if ( $sent_before && ! preg_match( '/^[134]\d{3}$/', $code ) ) {
-            return true;
-        }
-
-        if ( $http_status >= 400 && $http_status < 500 && ! in_array( $http_status, array( 408, 429 ), true ) ) {
-            return false;
-        }
-
-        if ( in_array( $code, array( 'http_request_failed', 'empty_response', 'json_decode_error', 'api_error' ), true ) ) {
-            return true;
-        }
-
-        return 0 === $http_status || 408 === $http_status || 429 === $http_status || $http_status >= 500;
+    private static function review_error(): \WP_Error {
+        return new \WP_Error(
+            'ys_shopline_refund_review',
+            __( '這筆退款需要人工核對，核對前不會再送出退款。請先到 SHOPLINE 後台查看是否已經退款，再依訂單頁上方的紅色說明處理。', 'ys-shopline-via-woocommerce' )
+        );
     }
 
     private static function reject_create_error( \WC_Order $order, array $attempt, \WP_Error $error ): \WP_Error {

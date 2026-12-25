@@ -119,6 +119,32 @@ final class YSApiError {
 	);
 
 	/**
+	 * 退款專用：SHOPLINE 明確說這一次沒有退款的代碼（官方錯誤碼「退款」一節與 1008 狀態錯誤）。
+	 *
+	 * @var string[]
+	 */
+	private const REFUND_REFUSED_CODES = array(
+		'1008', // Status error（實測：尚未請款就退款）
+		'1014', // Exceeded the allowable refund amount
+		'1015', // Merchant account not verified
+		'1016', // No transaction record
+		'1020', // Refund period expired (180 days)
+		'1021', // Order does not exist or is in exception status
+		'1022', // Merchant balance not enough
+		'1023', // The refund request can not be processed
+		'1202', // Online refund not supported
+		'4502', // Order does not exist or is in exception status
+		'4700', // Order does not exist
+		'4701', // Exceeds the refundable amount
+		'4702', // Insufficient merchant balance
+		'4703', // Exceeded the refundable time limit
+		'4704', // The refund failed
+		'4705', // Refund amount not valid
+		'4706', // Previous refund is still processing
+		'4707', // Partial refund not supported
+	);
+
+	/**
 	 * 分類建立交易的 API WP_Error。
 	 *
 	 * @param \WP_Error $error API 回傳的 WP_Error。
@@ -133,6 +159,26 @@ final class YSApiError {
 		$code = (string) $error->get_error_code();
 
 		return in_array( $code, self::REJECTED_CODES, true ) ? 'rejected' : 'unknown';
+	}
+
+	/**
+	 * SHOPLINE 是否明確拒絕了這一次退款。
+	 *
+	 * 系統異常（1999）、通路逾時（4003）、仍在處理（4458）與沒看過的代碼都可能已經退了，一律不算。
+	 * 1001／1013 是 SHOPLINE 已經有這個參考編號的退款（沙盒實測：帶相同的 idempotentKey 再送也是回 1001，
+	 * 不會回原本那一筆），更不能當成沒有退款。沒有代碼的 HTTP 4xx（api_error）是在門外就被擋下，算拒絕。
+	 *
+	 * @param \WP_Error $error 退款 API 回傳的錯誤。
+	 */
+	public static function is_refund_refused( \WP_Error $error ): bool {
+		$data        = $error->get_error_data();
+		$http_status = is_array( $data ) ? (int) ( $data['http_status'] ?? 0 ) : 0;
+		$code        = (string) $error->get_error_code();
+
+		return $http_status >= 400 && $http_status < 500 && ! in_array( $http_status, array( 408, 429 ), true )
+			&& ( 'api_error' === $code
+				|| in_array( $code, self::REFUND_REFUSED_CODES, true )
+				|| in_array( $code, self::REJECTED_CODES, true ) );
 	}
 
 	/**

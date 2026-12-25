@@ -258,21 +258,49 @@ function ys_run_refund_record_contract(): void {
 		YS_Assert::eq( "$code: the notice ends it", array( true, 1, '' ), array( YSRefundReconciliation::handle_webhook( $order, $notice, 'trade.refund.succeeded' ), count( $order->refunds ), ys_refund_record_attempt( $order ) ) );
 	}
 
-	// 重送時被擋在門外（金鑰、權限、網址），不代表第一次沒有成立；SHOPLINE 針對這筆退款的答覆才算數。
+	// 第一次送出：只有 SHOPLINE 明確說沒有退款的代碼才解除鎖定，其他（系統異常、通路逾時、仍在處理、沒看過的代碼）都可能已經退了。
 	foreach ( array(
-		array( '2005', 400, true ),
-		array( 'ACCESS_DENIED', 400, true ),
-		array( 'api_error', 403, true ),
+		array( '1004', 400, false ),
+		array( '1008', 400, false ),
 		array( '1014', 400, false ),
+		array( '1022', 400, false ),
 		array( '4707', 400, false ),
+		array( '2005', 400, false ),
+		array( 'ACCESS_DENIED', 400, false ),
+		array( 'api_error', 403, false ),
+		array( '1018', 400, true ),
+		array( '1901', 400, true ),
+		array( '1999', 400, true ),
+		array( '4003', 400, true ),
+		array( '4458', 400, true ),
+		array( '9999', 400, true ),
+		array( '1014', 502, true ),
 	) as list( $code, $http_status, $stays ) ) {
+		list( $order, $api ) = ys_refund_record_fixture();
+		$api->create_responses = array( new WP_Error( $code, 'Refused', array( 'http_status' => $http_status ) ) );
+		list( $result ) = ys_refund_record_press( $order, $api );
+		YS_Assert::eq(
+			"first answer is $code ($http_status): " . ( $stays ? 'stays open' : 'can be started again' ),
+			$stays ? array( 'ys_shopline_refund_pending', '9201_refund_1 UNKNOWN' ) : array( $code, '' ),
+			array( ys_refund_error_code( $result ), ys_refund_record_attempt( $order ) )
+		);
+	}
+
+	// 重送被拒，不代表第一次沒有成立（餘額不足、狀態不符，正可能是第一次已經退了）：不解除鎖定，直接請店家核對。
+	foreach ( array( array( '1014', 400 ), array( '1021', 400 ), array( '4707', 400 ), array( '2005', 400 ), array( 'api_error', 403 ) ) as list( $code, $http_status ) ) {
 		foreach ( array( 'job', 'shop' ) as $who ) {
 			list( $order, $api ) = ys_refund_record_fixture();
 			$api->create_responses = array( new WP_Error( 'http_request_failed', 'Operation timed out' ), new WP_Error( $code, 'Refused', array( 'http_status' => $http_status ) ) );
 			ys_refund_record_press( $order, $api );
 			$order->refunds = array();
 			'job' === $who ? YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 ) : ys_refund_record_press( $order, $api );
-			YS_Assert::eq( "unknown refund, then $code for the $who: " . ( $stays ? 'stays open' : 'can be started again' ), $stays ? '9201_refund_1 UNKNOWN' : '', ys_refund_record_attempt( $order ) );
+			YS_Assert::eq( "unknown refund, then $code for the $who: the shop has to check", array( '9201_refund_1 UNKNOWN', 'remote_status_unresolved' ), array( ys_refund_record_attempt( $order ), $order->get_meta( YSOrderMeta::REFUND_REVIEW )['type'] ?? '' ) );
+			YS_Assert::is_true( "unknown refund, then $code for the $who: a note gives the reason", str_contains( implode( "\n", $order->notes ), $code ) );
+			$order->refunds = array();
+			list( $result ) = ys_refund_record_press( $order, $api );
+			YS_Assert::eq( "unknown refund, then $code for the $who: nothing is sent before the shop has checked", array( 'ys_shopline_refund_review', 2 ), array( ys_refund_error_code( $result ), $api->create_calls ) );
+			$order->refunds = array();
+			YS_Assert::eq( "unknown refund, then $code for the $who: a late notice still ends it", array( true, 1, '', '' ), array( YSRefundReconciliation::handle_webhook( $order, $notice, 'trade.refund.succeeded' ), count( $order->refunds ), ys_refund_record_attempt( $order ), $order->get_meta( YSOrderMeta::REFUND_REVIEW ) ) );
 		}
 	}
 

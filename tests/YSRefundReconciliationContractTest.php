@@ -654,7 +654,7 @@ function ys_run_refund_reconciliation_contract(): void {
 	$scheduled_reject_api->create_responses[] = new WP_Error( '1004', 'Refund rejected', array( 'http_status' => 400 ) );
 	\YSShoplinePayment::$test_api = $scheduled_reject_api;
 	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
-	YS_Assert::eq( 'scheduled idempotent replay clears a definitive create rejection', '', $scheduled_reject->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
+	YS_Assert::eq( 'a refused replay does not prove that nothing was refunded: the shop has to check', array( '9201_refund_1', 'remote_status_unresolved' ), array( $scheduled_reject->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA )['refund_reference'] ?? '', $scheduled_reject->get_meta( YSOrderMeta::REFUND_REVIEW )['type'] ?? '' ) );
 	YS_Assert::eq( 'scheduled definitive rejection does not enqueue another query', 0, count( $GLOBALS['ys_test_scheduled_actions'] ) );
 
 	echo "== Refund reconciliation: API envelope integrity ==\n";

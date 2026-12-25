@@ -495,7 +495,7 @@ $scenarios = [
             $same("refund of $amount gets the lock while another one of 100 is open: only the open one is sent and recorded", $state(100, 100, 1, false, 8), $look($id));
         }
     },
-    'killed' => static function () use ($start, $run, $look, $same, $state, $remote): void {
+    'killed' => static function () use ($start, $run, $look, $same, $state, $remote, $review): void {
         $create = '/trade/refund/create';
         $id     = $start();
         $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => [$create, PHP_INT_MAX, 'kill']]);
@@ -519,7 +519,8 @@ $scenarios = [
             $state['paid'] = 0;
         });
         $run(['do' => 'schedule', 'order' => $id]);
-        $same('killed before sending, then SHOPLINE refuses: nothing sent, nothing recorded', $state(0, 0, 0, false, 7), $look($id));
+        $same('killed before sending, then SHOPLINE refuses: nothing sent, nothing recorded, the shop has to check', [$state(0, 0, 0, true, 7), 'remote_status_unresolved'], [$look($id), $review($id)]);
+        $same('killed before sending, then SHOPLINE refuses: pressing again sends nothing', true, str_contains($run(['do' => 'refund', 'order' => $id, 'amount' => 100])['error'], '需要人工核對'));
         foreach (['webhook', 'recheck'] as $end) {
             $id = $start('PROCESSING');
             $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'cut' => ['/trade/refund/get', 1, 'kill']]);
