@@ -9,7 +9,7 @@
  * Text Domain: ys-shopline-via-woocommerce
  * Domain Path: /languages
  * Requires at least: 6.0
- * Requires PHP: 8.0
+ * Requires PHP: 8.1
  * WC requires at least: 7.0
  * WC tested up to: 10.4
  */
