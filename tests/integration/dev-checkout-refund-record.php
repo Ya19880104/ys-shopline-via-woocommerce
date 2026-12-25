@@ -226,7 +226,7 @@ if (['clean'] === $args) {
 }
 
 /** 一張已付款的訂單：三件、每件 100 元，扣過庫存。 */
-$start = static function (string $status = 'SUCCEEDED') use (&$orders, &$product, $remote): int {
+$start = static function (string $status = 'SUCCEEDED', string $gateway = 'ys_shopline_credit') use (&$orders, &$product, $remote): int {
     putenv('YS_SLP_STATE=' . tempnam(sys_get_temp_dir(), 'ys-slp-refund'));
     $remote(static function (array &$state) use ($status): void {
         $state['status'] = $status;
@@ -242,7 +242,7 @@ $start = static function (string $status = 'SUCCEEDED') use (&$orders, &$product
     $order->set_created_via(YS_SLP_REFUND_MARKER);
     $order->set_currency('TWD');
     $order->set_billing_email('slp-refund@example.invalid');
-    $order->set_payment_method('ys_shopline_credit');
+    $order->set_payment_method($gateway);
     $order->add_product($product, 3);
     $order->calculate_totals(false);
     $order->save();
@@ -402,6 +402,36 @@ $scenarios = [
         $id = $start();
         $run(['do' => 'refund', 'order' => $id, 'amount' => 300, 'break' => $broken, 'then' => ['do' => 'schedule']]);
         $same('persistent cache: scheduled job restores a full refund', $state(300, 300, 1, false, 10), $look($id));
+    },
+    'race' => static function () use ($start, $run, $look, $same, $state, $broken): void {
+        // 這個掛鉤在 WooCommerce 記下「退款前餘額」之後、送出之前：等鎖的請求就停在這裡。
+        $waits = 'woocommerce_before_order_refund_object_save';
+        $id    = $start();
+        $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'break' => $broken]);
+        $done = $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'meanwhile' => [$waits, ['do' => 'schedule', 'order' => $id]]]);
+        $same('record restored while the shop presses again: refund is refused', true, str_contains($done['error'], '重新整理'));
+        $same('record restored while the shop presses again: no more money is sent', $state(100, 100, 1, false, 8), $look($id));
+        $same('after reloading, the next refund is a real one', '', $run(['do' => 'refund', 'order' => $id, 'amount' => 100])['error']);
+        $same('after reloading, the next refund is sent once', $state(200, 200, 2, false, 9), $look($id));
+        $id   = $start();
+        $done = $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'meanwhile' => [$waits, ['do' => 'refund', 'order' => $id, 'amount' => 100]]]);
+        $same('pressed twice at the same time: the second is refused', ['', true], [$done['meanwhile']['error'], str_contains($done['error'], '重新整理')]);
+        $same('pressed twice at the same time: sent once', $state(100, 100, 1, false, 8), $look($id));
+        $id   = $start('PROCESSING');
+        $done = $run(['do' => 'refund', 'order' => $id, 'amount' => 100, 'meanwhile' => [$waits, ['do' => 'refund', 'order' => $id, 'amount' => 50]]]);
+        $same('two different refunds, the first still open: the second is refused', true, str_contains($done['error'], '正在確認中'));
+        $run(['do' => 'webhook', 'order' => $id]);
+        $run(['do' => 'schedule', 'order' => $id]);
+        $same('two different refunds, the first still open: only the first is sent and recorded', $state(50, 50, 1, false, 8), $look($id));
+    },
+    'bnpl' => static function () use ($start, $run, $look, $same, $state): void {
+        $id = $start('SUCCEEDED', 'ys_shopline_bnpl');
+        foreach ([100, 200] as $amount) {
+            $same("Chailease: $amount of 300 is refused", true, str_contains($run(['do' => 'refund', 'order' => $id, 'amount' => $amount])['error'], '不支援部分退款'));
+        }
+        $same('Chailease: a partial refund sends nothing', $state(0, 0, 0, false, 7), $look($id));
+        $same('Chailease: full refund succeeds', '', $run(['do' => 'refund', 'order' => $id, 'amount' => 300])['error']);
+        $same('Chailease: full refund is sent and recorded', $state(300, 300, 1, false, 10), $look($id));
     },
     'note' => static function () use ($start, $run, $look, $same, $state): void {
         $id = $start();

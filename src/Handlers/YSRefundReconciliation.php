@@ -37,7 +37,10 @@ final class YSRefundReconciliation {
     /** @var array<int, array<string, mixed>> */
     private static array $request_snapshots = array();
 
-    /** @var array<int, object> Temporary Woo refunds captured before first save. */
+    /** @var array<int, float> 退款前的可退餘額，每張訂單一個。 */
+    private static array $balances = array();
+
+    /** @var array<int, object> Woo's temporary refunds. */
     private static array $request_refunds = array();
 
     /** @var array<string, mixed>|null */
@@ -47,6 +50,7 @@ final class YSRefundReconciliation {
     private static string $held_lock = '';
 
     public static function init(): void {
+        add_action( 'woocommerce_before_order_refund_object_save', array( self::class, 'remember_balance' ) );
         add_action( 'woocommerce_create_refund', array( self::class, 'capture_refund_request' ), 10, 2 );
         add_filter( 'woocommerce_can_restock_refunded_items', array( self::class, 'prevent_second_restock' ), PHP_INT_MAX, 3 );
         // wc_create_refund() 的最後一個掛鉤，而且排在最後執行：走到這裡，WooCommerce 才真的留下退款紀錄。
@@ -56,7 +60,21 @@ final class YSRefundReconciliation {
     }
 
     /**
-     * Capture WooCommerce refund arguments before the temporary refund is saved.
+     * 記下退款前的可退餘額。
+     *
+     * WooCommerce 計算稅額時就先存了暫存退款，走到 woocommerce_create_refund 時，餘額多半已經扣掉這一筆。
+     *
+     * @param object $refund 即將存檔的退款。
+     */
+    public static function remember_balance( $refund ): void {
+        $order = $refund->get_id() ? null : wc_get_order( $refund->get_parent_id() );
+        if ( $order instanceof \WC_Order ) {
+            self::$balances[ $order->get_id() ] = (float) $order->get_remaining_refund_amount();
+        }
+    }
+
+    /**
+     * Capture the arguments of a WooCommerce refund that goes through the gateway.
      *
      * @param object $refund Temporary WC_Order_Refund object.
      * @param array  $args   wc_create_refund() arguments.
@@ -81,10 +99,9 @@ final class YSRefundReconciliation {
         $snapshot = self::normalize_snapshot( $args );
         $order    = wc_get_order( $order_id );
         if ( $order instanceof \WC_Order && method_exists( $order, 'get_remaining_refund_amount' ) ) {
-            // This hook runs before Woo saves the temporary refund, so this is
-            // the authoritative pre-request refundable balance.
-            $snapshot['refundable_before_request'] = (float) $order->get_remaining_refund_amount();
+            $snapshot['refundable_before_request'] = self::$balances[ $order_id ] ?? (float) $order->get_remaining_refund_amount();
         }
+        unset( self::$balances[ $order_id ] );
 
         self::$request_snapshots[ $order_id ] = $snapshot;
         if ( is_object( $refund ) && method_exists( $refund, 'update_meta_data' ) ) {
@@ -335,6 +352,21 @@ final class YSRefundReconciliation {
             return new \WP_Error(
                 'ys_shopline_refund_snapshot_mismatch',
                 __( '退款金額與 WooCommerce 暫存退款資料不一致，SHOPLINE 尚未送出退款。請重新整理後再試。', 'ys-shopline-via-woocommerce' )
+            );
+        }
+
+        // 等鎖的時候，排程或另一個人可能剛完成一筆退款；店家是看著舊的餘額按的，照送就會多退一次。
+        $order->read_meta_data( true );
+        self::forget_refunded_total();
+        $others = isset( $snapshot['refundable_before_request'] )
+            ? \YSShoplinePayment::get_formatted_amount( (float) $snapshot['refundable_before_request'], $currency )
+                - \YSShoplinePayment::get_formatted_amount( (float) $order->get_remaining_refund_amount(), $currency )
+                - $minor
+            : 0;
+        if ( $others > 1 ) { // 1 是小數進位的誤差。
+            return new \WP_Error(
+                'ys_shopline_refund_balance_changed',
+                __( '這張訂單剛剛登記了另一筆退款，可退金額已經改變，所以這次沒有送出退款。請重新整理訂單，確認後再操作。', 'ys-shopline-via-woocommerce' )
             );
         }
 

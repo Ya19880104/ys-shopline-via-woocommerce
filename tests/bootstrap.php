@@ -337,8 +337,12 @@ if ( ! class_exists( 'YS_Test_Refund_Object' ) ) {
 		public array $meta = array();
 		public int $save_count = 0;
 
-		public function __construct() {
-			$this->id = self::$next_id++;
+		public function __construct( ?int $id = null ) {
+			$this->id = $id ?? self::$next_id++;
+		}
+
+		public function get_parent_id(): int {
+			return 9201;
 		}
 
 		public function get_id(): int {

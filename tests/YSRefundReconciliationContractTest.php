@@ -21,6 +21,8 @@ final class YS_Refund_Test_Order extends WC_Order {
 	public array $refunds = array();
 	public array $items = array();
 	public ?Throwable $save_error = null;
+	/** @var array<string, mixed>|null 別的程序剛存進資料庫、這個物件還沒讀到的內容。 */
+	public ?array $stored_meta = null;
 
 	public function get_id(): int {
 		return 9201;
@@ -36,6 +38,10 @@ final class YS_Refund_Test_Order extends WC_Order {
 
 	public function delete_meta_data( string $key ): void {
 		unset( $this->meta[ $key ] );
+	}
+
+	public function read_meta_data( bool $force_read = false ): void {
+		$this->meta = $force_read && null !== $this->stored_meta ? $this->stored_meta : $this->meta;
 	}
 
 	public function save(): void {

@@ -101,6 +101,44 @@ function ys_run_refund_record_contract(): void {
 	YS_Assert::eq( 'repair does not trust a stale refunded total', array( 1, '' ), array( count( $order->refunds ), ys_refund_record_attempt( $order ) ) );
 	$GLOBALS['ys_test_stale_refund_total'] = false;
 
+	echo "== Refund record: the order changed while this request waited for the lock ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_capture( 100.0 );
+	$order->remaining_refund = 100.0; // 300 - 剛補回的 100 - 這次暫存的 100。
+	$result = YSRefundReconciliation::process( $order, 100.0, 'Customer requested refund', $api, 'ys_shopline_credit', 'CreditCard' );
+	YS_Assert::eq( 'a refund recorded meanwhile stops this one', 'ys_shopline_refund_balance_changed', ys_refund_error_code( $result ) );
+	YS_Assert::eq( 'a refund recorded meanwhile: nothing is sent', array( 0, '' ), array( $api->create_calls, ys_refund_record_attempt( $order ) ) );
+	ys_refund_capture( 100.0 );
+	$order->remaining_refund = 0.0; // 100 - 這次暫存的 100。
+	$result = YSRefundReconciliation::process( $order, 100.0, 'Customer requested refund', $api, 'ys_shopline_credit', 'CreditCard' );
+	YS_Assert::eq( 'the same refund goes ahead when nothing changed meanwhile', array( true, 1 ), array( $result, $api->create_calls ) );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$api->create_responses = array( array( 'status' => 'PROCESSING' ) );
+	$api->query_responses  = array( ys_refund_response( 'PROCESSING' ) );
+	ys_refund_record_press( $order, $api, 50.0 );
+	$open = ys_refund_record_attempt( $order );
+	$order->stored_meta = $order->meta;
+	unset( $order->meta[ YSOrderMeta::REFUND_CONFIRMATION_DATA ], $order->meta[ YSOrderMeta::REFUND_ATTEMPT ] );
+	list( $result ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'an open refund saved meanwhile is seen', 'ys_shopline_refund_in_progress', ys_refund_error_code( $result ) );
+	YS_Assert::eq( 'an open refund saved meanwhile is not overwritten', array( 1, $open ), array( $api->create_calls, ys_refund_record_attempt( $order ) ) );
+
+	echo "== Refund record: the balance before the refund is read before Woo saves anything ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	YSRefundReconciliation::remember_balance( new YS_Test_Refund_Object( 0 ) );
+	$order->remaining_refund = 100.0; // 300 - 這次暫存的 200：WooCommerce 已經先存了。
+	YSRefundReconciliation::remember_balance( new YS_Test_Refund_Object() );
+	ys_refund_capture( 200.0 );
+	$result = YSRefundReconciliation::process( $order, 200.0, 'Customer requested refund', $api, 'ys_shopline_bnpl', 'ChaileaseBNPL' );
+	YS_Assert::eq( 'Chailease: 200 of 300 is a partial refund', array( 'ys_shopline_chailease_partial_refund', 0 ), array( ys_refund_error_code( $result ), $api->create_calls ) );
+	ys_refund_capture( 100.0 );
+	$order->remaining_refund = 0.0;
+	$result = YSRefundReconciliation::process( $order, 100.0, 'Customer requested refund', $api, 'ys_shopline_credit', 'CreditCard' );
+	YS_Assert::eq( 'a remembered balance is used only once', array( true, 1 ), array( $result, $api->create_calls ) );
+
 	echo "== Refund record: record kept although Woo did not finish ==\n";
 
 	list( $order, $api ) = ys_refund_record_fixture();
