@@ -501,6 +501,12 @@ if ( ! function_exists( 'as_schedule_single_action' ) ) {
 		if ( null !== $GLOBALS['ys_test_schedule_result'] ) {
 			return (int) $GLOBALS['ys_test_schedule_result'];
 		}
+		// 和真的 Action Scheduler 一樣：$unique 只比對 hook 與 group，不看參數，執行中的工作也算。
+		foreach ( $unique ? $GLOBALS['ys_test_scheduled_actions'] : array() as $action ) {
+			if ( $hook === $action['hook'] && $group === $action['group'] ) {
+				return 0;
+			}
+		}
 		$GLOBALS['ys_test_scheduled_actions'][] = compact( 'timestamp', 'hook', 'args', 'group', 'unique', 'priority' );
 		return count( $GLOBALS['ys_test_scheduled_actions'] );
 	}

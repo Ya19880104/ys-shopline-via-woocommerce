@@ -12,6 +12,7 @@ namespace YangSheep\ShoplinePayment\Admin;
 defined( 'ABSPATH' ) || exit;
 
 use YangSheep\ShoplinePayment\Utils\YSOrderMeta;
+use YangSheep\ShoplinePayment\Utils\YSRefundStatus;
 use WC_Payment_Tokens;
 
 /**
@@ -256,7 +257,7 @@ final class YSOrderPaymentAdmin {
 			$review = $order->get_meta( YSOrderMeta::REFUND_REVIEW );
 			switch ( (string) ( $review['type'] ?? '' ) ) {
 				case 'local_refund_creation_failed':
-					$messages[] = __( 'SHOPLINE 已確認退款成功，但 WooCommerce 退款補登失敗。系統不會再次呼叫遠端退款；請核對 SHOPLINE 後人工補登 WooCommerce 退款。', 'ys-shopline-via-woocommerce' );
+					$messages[] = __( 'SHOPLINE 已確認退款成功，但 WooCommerce 退款補登失敗。系統不會再次呼叫遠端退款；請核對 SHOPLINE 後，在「訂單付款資訊」按「立即補回退款紀錄」，或人工補登 WooCommerce 退款。', 'ys-shopline-via-woocommerce' );
 					break;
 				case 'remote_envelope_mismatch':
 					$messages[] = __( 'SHOPLINE 退款回應與本次退款資料不一致，系統已停止自動補登。請核對退款編號、參考編號、金額與幣別，確認前請勿再次退款。', 'ys-shopline-via-woocommerce' );
@@ -465,12 +466,18 @@ final class YSOrderPaymentAdmin {
 		$attempt   = $order->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA );
 		$reference = is_array( $attempt ) ? (string) ( $attempt['refund_reference'] ?? '' ) : '';
 		$status    = is_array( $attempt ) ? (string) ( $attempt['last_status'] ?? '' ) : '';
+		$refunded  = YSRefundStatus::is_succeeded( $status );
 		$order_id  = $order->get_id();
 		?>
 		<div class="ys-shopline-refund-recheck" style="margin-top:12px;padding:10px;border:1px solid #dcdcde;border-left:4px solid #dba617;background:#fcf9e8;">
 			<p style="margin:0 0 8px;">
-				<strong><?php esc_html_e( 'SHOPLINE 退款確認中', 'ys-shopline-via-woocommerce' ); ?></strong><br>
-				<?php esc_html_e( '退款請求已送出 API，但尚未收到確認結果。確認成功後才會建立 WooCommerce 退款單並回補庫存。', 'ys-shopline-via-woocommerce' ); ?><br>
+				<?php if ( $refunded ) : ?>
+					<strong><?php esc_html_e( 'SHOPLINE 已經退款，WooCommerce 還沒有這筆退款紀錄', 'ys-shopline-via-woocommerce' ); ?></strong><br>
+					<?php esc_html_e( '錢已經退出去了，請勿再退一次。系統會自動補回退款紀錄，也可以按下面的按鈕立即補回；補回時不會再送出退款。', 'ys-shopline-via-woocommerce' ); ?><br>
+				<?php else : ?>
+					<strong><?php esc_html_e( 'SHOPLINE 退款確認中', 'ys-shopline-via-woocommerce' ); ?></strong><br>
+					<?php esc_html_e( '退款請求已送出 API，但尚未收到確認結果。確認成功後才會建立 WooCommerce 退款單並回補庫存。', 'ys-shopline-via-woocommerce' ); ?><br>
+				<?php endif; ?>
 				<?php if ( '' !== $reference ) : ?>
 					<span><?php esc_html_e( '退款參考編號：', 'ys-shopline-via-woocommerce' ); ?><code><?php echo esc_html( $reference ); ?></code></span><br>
 				<?php endif; ?>
@@ -478,7 +485,7 @@ final class YSOrderPaymentAdmin {
 					<span><?php esc_html_e( '最後回報狀態：', 'ys-shopline-via-woocommerce' ); ?><code><?php echo esc_html( $status ); ?></code></span>
 				<?php endif; ?>
 			</p>
-			<button type="button" class="button" id="ys-shopline-refund-recheck-btn"><?php esc_html_e( '立即查詢退款結果', 'ys-shopline-via-woocommerce' ); ?></button>
+			<button type="button" class="button" id="ys-shopline-refund-recheck-btn"><?php echo esc_html( $refunded ? __( '立即補回退款紀錄', 'ys-shopline-via-woocommerce' ) : __( '立即查詢退款結果', 'ys-shopline-via-woocommerce' ) ); ?></button>
 			<span id="ys-shopline-refund-recheck-msg" style="margin-left:8px;"></span>
 		</div>
 		<script>

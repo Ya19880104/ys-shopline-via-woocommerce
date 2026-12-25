@@ -19,6 +19,8 @@ final class YS_Refund_Test_Order extends WC_Order {
 	public float $total = 100.0;
 	public float $remaining_refund = 100.0;
 	public array $refunds = array();
+	public array $items = array();
+	public ?Throwable $save_error = null;
 
 	public function get_id(): int {
 		return 9201;
@@ -37,7 +39,14 @@ final class YS_Refund_Test_Order extends WC_Order {
 	}
 
 	public function save(): void {
+		if ( $this->save_error ) {
+			throw $this->save_error;
+		}
 		$this->save_count++;
+	}
+
+	public function get_items(): array {
+		return $this->items;
 	}
 
 	public function add_order_note( string $note ): void {
@@ -269,18 +278,22 @@ function ys_run_refund_reconciliation_contract(): void {
 	$credit_result = YSRefundReconciliation::process( $credit, 50.0, 'Credit partial', $credit_api, 'ys_shopline_credit', 'CreditCard' );
 	YS_Assert::eq( 'credit-card partial refund remains supported', true, $credit_result );
 	YS_Assert::eq( 'credit-card partial refund creates one remote refund', 1, $credit_api->create_calls );
+	$credit->refunds[] = $credit_temporary_refund;
+	YSRefundReconciliation::confirm_local_refund( 9201, $credit_temporary_refund->get_id() ); // WooCommerce 走完退款流程。
 	YS_Assert::eq( 'confirmed synchronous success clears active attempt', '', $credit->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
 	YS_Assert::eq( 'confirmed synchronous success clears stale refund review', '', $credit->get_meta( YSOrderMeta::REFUND_REVIEW ) );
 	YS_Assert::eq( 'synchronous Woo refund is tagged with the persistent SHOPLINE reference', '9201_refund_1', $credit_temporary_refund->get_meta( YSOrderMeta::REFUND_REFERENCE ) );
 
 	// 立即查詢即確認成功 → Woo 保留暫存退款（回 true），且只查一次。
 	$polled = ys_refund_test_order();
-	ys_refund_capture();
+	$polled_temporary_refund = ys_refund_capture();
 	$polled_api = new YS_Refund_Test_Api( $polled );
 	$polled_api->query_responses = array( ys_refund_response( 'SUCCEEDED' ) );
 	$polled_result = YSRefundReconciliation::process( $polled, 100.0, 'Immediate success', $polled_api, 'ys_shopline_bnpl', 'ChaileaseBNPL' );
 	YS_Assert::eq( 'immediate query success lets Woo retain its temporary refund', true, $polled_result );
 	YS_Assert::eq( 'immediate query success needs only one query', 1, $polled_api->query_calls );
+	$polled->refunds[] = $polled_temporary_refund;
+	YSRefundReconciliation::confirm_local_refund( 9201, $polled_temporary_refund->get_id() );
 	YS_Assert::eq( 'immediate query success clears active attempt', '', $polled->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA ) );
 
 	// 立即查詢仍在途 → 絕不繼續輪詢（不得 sleep 佔住 admin request），一律交排程收斂。

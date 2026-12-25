@@ -1,0 +1,208 @@
+<?php
+/**
+ * Contract tests: a confirmed SHOPLINE refund stays known until WooCommerce has kept its refund record.
+ *
+ * WooCommerce deletes the refund record when another plugin throws after the money has left. If the
+ * attempt were already forgotten by then, pressing "refund" again would send the money a second time.
+ *
+ * @package YangSheep\ShoplinePayment\Tests
+ */
+
+declare(strict_types=1);
+
+use YangSheep\ShoplinePayment\Handlers\YSRefundReconciliation;
+use YangSheep\ShoplinePayment\Utils\YSOrderMeta;
+
+/** 可以多次部分退款的信用卡訂單；品項 12 記著 WooCommerce 已加回多少庫存。 */
+function ys_refund_record_fixture(): array {
+	YSRefundReconciliation::release_held_lock();
+	$order        = ys_refund_test_order( 'ys_shopline_credit', 300.0 );
+	$order->total = 300.0;
+	$order->items = array( 12 => new YS_Test_Refund_Object() );
+	$GLOBALS['ys_test_refund_creations']       = array();
+	$GLOBALS['ys_test_refund_creation_result'] = null;
+	$api = new YS_Refund_Test_Api( $order );
+	$api->create_responses = array_fill( 0, 5, array( 'status' => 'SUCCEEDED' ) );
+	\YSShoplinePayment::$test_api = $api;
+	return array( $order, $api );
+}
+
+/** 店家按一次退款：WooCommerce 先存暫存紀錄，再呼叫金流。 */
+function ys_refund_record_press( YS_Refund_Test_Order $order, YS_Refund_Test_Api $api, float $amount = 100.0 ): array {
+	$record           = ys_refund_capture( $amount );
+	$order->refunds[] = $record;
+	return array( YSRefundReconciliation::process( $order, $amount, 'Customer requested refund', $api, 'ys_shopline_credit', 'CreditCard' ), $record );
+}
+
+function ys_refund_record_attempt( YS_Refund_Test_Order $order ): string {
+	$attempt = $order->get_meta( YSOrderMeta::REFUND_CONFIRMATION_DATA );
+	return is_array( $attempt ) ? $attempt['refund_reference'] . ' ' . $attempt['last_status'] : '';
+}
+
+function ys_refund_record_locks(): string {
+	$locks = array_map(
+		static fn( string $query ): string => str_contains( $query, 'GET_LOCK' ) ? 'get' : 'release',
+		$GLOBALS['wpdb']->queries
+	);
+	return implode( ' ', $locks );
+}
+
+function ys_run_refund_record_contract(): void {
+	echo "== Refund record: the attempt lives until WooCommerce is done ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	list( $result, $record ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'confirmed refund lets Woo keep its record', true, $result );
+	YS_Assert::eq( 'confirmed refund is still remembered while Woo works', '9201_refund_1 SUCCEEDED', ys_refund_record_attempt( $order ) );
+	YS_Assert::eq( 'a job is planned in case Woo loses the record', array( 9201, '9201_refund_1', 0 ), $GLOBALS['ys_test_scheduled_actions'][0]['args'] ?? array() );
+	YSRefundReconciliation::confirm_local_refund( 9201, $record->get_id() + 1000 );
+	YS_Assert::eq( 'another refund does not end this attempt', '9201_refund_1 SUCCEEDED', ys_refund_record_attempt( $order ) );
+	YSRefundReconciliation::confirm_local_refund( 9201, $record->get_id() );
+	YS_Assert::eq( 'the attempt ends when Woo has finished this refund', '', ys_refund_record_attempt( $order ) );
+	$history = $order->get_meta( YSOrderMeta::REFUND_HISTORY );
+	YS_Assert::eq( 'history keeps the Woo refund ID', array( 'local_refund_created', $record->get_id() ), array( end( $history )['event'], end( $history )['wc_refund_id'] ) );
+
+	echo "== Refund record: lost record, refund pressed again ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api );
+	$order->refunds = array(); // 別的外掛丟出例外，WooCommerce 刪掉紀錄。
+	$order->notes   = array();
+	list( $result, $record ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'same refund again succeeds', true, $result );
+	YS_Assert::eq( 'same refund again sends nothing to SHOPLINE', array( 1, 0 ), array( $api->create_calls, $api->query_calls ) );
+	YS_Assert::eq( 'restored record carries the first reference', '9201_refund_1', $record->get_meta( YSOrderMeta::REFUND_REFERENCE ) );
+	YS_Assert::is_true( 'order note says that no money was sent again', str_contains( $order->notes[0] ?? '', '沒有再送一次' ) );
+	YSRefundReconciliation::confirm_local_refund( 9201, $record->get_id() );
+	list( $result ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'the next refund is a real one', array( true, 2, '9201_refund_2 SUCCEEDED' ), array( $result, $api->create_calls, ys_refund_record_attempt( $order ) ) );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api );
+	$order->refunds = array();
+	$GLOBALS['ys_test_scheduled_actions'] = array();
+	list( $result ) = ys_refund_record_press( $order, $api, 50.0 );
+	YS_Assert::eq( 'different refund is refused while a record is missing', 'ys_shopline_refund_record_missing', ys_refund_error_code( $result ) );
+	YS_Assert::is_true( 'refusal names the refunded amount', is_wp_error( $result ) && str_contains( $result->get_error_message(), '100' ) );
+	YS_Assert::eq( 'different refund sends nothing to SHOPLINE', array( 1, 0 ), array( $api->create_calls, $api->query_calls ) );
+	YS_Assert::eq( 'missing record stays known', '9201_refund_1 SUCCEEDED', ys_refund_record_attempt( $order ) );
+	YS_Assert::eq( 'refusal plans the repair', 1, count( $GLOBALS['ys_test_scheduled_actions'] ) );
+
+	echo "== Refund record: record kept although Woo did not finish ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	list( , $kept ) = ys_refund_record_press( $order, $api );
+	list( $result ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'the next refund goes ahead when the record exists', array( true, 2 ), array( $result, $api->create_calls ) );
+	YS_Assert::eq( 'the next refund has its own idempotency key', 2, count( array_unique( $api->create_keys ) ) );
+	YS_Assert::eq( 'the next refund has its own attempt', '9201_refund_2 SUCCEEDED', ys_refund_record_attempt( $order ) );
+	YS_Assert::eq( 'the kept record keeps its reference', '9201_refund_1', $kept->get_meta( YSOrderMeta::REFUND_REFERENCE ) );
+
+	echo "== Refund record: nobody else touches the record while Woo works ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	list( , $record ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'lock is held after a confirmed refund', 'get', ys_refund_record_locks() );
+	YSRefundReconciliation::confirm_local_refund( 9201, $record->get_id() );
+	YS_Assert::eq( 'lock is released when Woo has finished', 'get release', ys_refund_record_locks() );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$api->create_responses = array();
+	$api->query_responses  = array( ys_refund_response( 'PROCESSING' ) );
+	ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'lock is held until Woo has removed the record of a pending refund', 'get', ys_refund_record_locks() );
+	YSRefundReconciliation::release_held_lock();
+	YSRefundReconciliation::release_held_lock();
+	YS_Assert::eq( 'lock is released once at the end of the request', 'get release', ys_refund_record_locks() );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api );
+	ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'the next refund in the same request releases the lock first', 'get release get', ys_refund_record_locks() );
+	YSRefundReconciliation::release_held_lock();
+
+	echo "== Refund record: stock is put back once ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$restock = static fn( bool $allowed, int $quantity = 2 ) => YSRefundReconciliation::prevent_second_restock(
+		$allowed,
+		$order,
+		array_replace_recursive( ys_refund_snapshot_args()['line_items'], array( 12 => array( 'qty' => $quantity ) ) )
+	);
+	YS_Assert::eq( 'restock is untouched without an attempt', true, $restock( true ) );
+	$order->items[12]->update_meta_data( '_restock_refunded_items', 1 );
+	list( , $record ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'first restock of a refund is allowed', true, $restock( true ) );
+	YS_Assert::eq( 'a refusal by another plugin is kept', false, $restock( false ) );
+	$order->items[12]->update_meta_data( '_restock_refunded_items', 3 );
+	$order->refunds = array();
+	list( , $record ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'restoring the record does not restock again', false, $restock( true ) );
+	YS_Assert::eq( 'a different refund of the same product may restock', true, $restock( true, 1 ) );
+	YSRefundReconciliation::confirm_local_refund( 9201, $record->get_id() );
+	YS_Assert::eq( 'restock is allowed again afterwards', true, $restock( true ) );
+
+	echo "== Refund record: the shop registers the refund by hand ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api );
+	$order->refunds = array();
+	$other = ys_refund_capture( 50.0, array( 'refund_payment' => false ) );
+	YS_Assert::eq( 'manual refund of another amount is not taken for it', '', $other->get_meta( YSOrderMeta::REFUND_REFERENCE ) );
+	$manual = ys_refund_capture( 100.0, array( 'refund_payment' => false ) );
+	YS_Assert::eq( 'manual refund of the same amount is the missing record', '9201_refund_1', $manual->get_meta( YSOrderMeta::REFUND_REFERENCE ) );
+	$order->refunds[] = $manual;
+	$second = ys_refund_capture( 100.0, array( 'refund_payment' => false ) );
+	YS_Assert::eq( 'a second manual refund is an ordinary one', '', $second->get_meta( YSOrderMeta::REFUND_REFERENCE ) );
+	YSRefundReconciliation::confirm_local_refund( 9201, $manual->get_id() );
+	YS_Assert::eq( 'manual record ends the attempt', '', ys_refund_record_attempt( $order ) );
+
+	echo "== Refund record: repair by job and by button ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api );
+	$order->refunds = array();
+	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
+	YS_Assert::eq( 'job restores the record without the gateway', array( 1, false ), array( count( $GLOBALS['ys_test_refund_creations'] ), $GLOBALS['ys_test_refund_creations'][0]['refund_payment'] ?? null ) );
+	YS_Assert::eq( 'job ends the attempt', '', ys_refund_record_attempt( $order ) );
+	YS_Assert::eq( 'job asks SHOPLINE nothing', array( 1, 0 ), array( $api->create_calls, $api->query_calls ) );
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	ys_refund_record_press( $order, $api );
+	$order->refunds = array();
+	$GLOBALS['ys_test_refund_creation_result'] = new WP_Error( 'error', 'Another plugin is broken' );
+	YSRefundReconciliation::reconcile( 9201, '9201_refund_1', 0 );
+	YS_Assert::eq( 'failed repair raises the review mark', 'local_refund_creation_failed', $order->get_meta( YSOrderMeta::REFUND_REVIEW )['type'] ?? '' );
+	$failed = YSRefundReconciliation::manual_recheck( 9201 );
+	YS_Assert::eq( 'button tries again', 2, count( $GLOBALS['ys_test_refund_creations'] ) );
+	YS_Assert::eq( 'button does not claim a success that did not happen', 'review', $failed['state'] );
+	list( $result ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'pressing refund again is possible after a failed repair', array( true, 1 ), array( $result, $api->create_calls ) );
+	YS_Assert::eq( 'review mark stays until the record exists', 'local_refund_creation_failed', $order->get_meta( YSOrderMeta::REFUND_REVIEW )['type'] ?? '' );
+	$order->refunds = array();
+	$GLOBALS['ys_test_refund_creation_result'] = null;
+	$repaired = YSRefundReconciliation::manual_recheck( 9201 );
+	YS_Assert::eq( 'button restores the record once the plugin works', array( 'succeeded', 1 ), array( $repaired['state'], count( $order->refunds ) ) );
+	YS_Assert::eq( 'nothing is left open', array( '', '' ), array( ys_refund_record_attempt( $order ), $order->get_meta( YSOrderMeta::REFUND_REVIEW ) ) );
+
+	echo "== Refund record: the safety net never harms the refund ==\n";
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	$GLOBALS['ys_test_schedule_result'] = 0;
+	list( $result ) = ys_refund_record_press( $order, $api );
+	YS_Assert::eq( 'refund succeeds although the job could not be planned', true, $result );
+	YS_Assert::eq( 'no alarm for a refund that is fine', '', $order->get_meta( YSOrderMeta::REFUND_REVIEW ) );
+	$GLOBALS['ys_test_schedule_result'] = null;
+
+	list( $order, $api ) = ys_refund_record_fixture();
+	list( , $record ) = ys_refund_record_press( $order, $api );
+	$order->save_error = new RuntimeException( 'Another plugin broke while saving the order' );
+	$escaped = false;
+	try {
+		YSRefundReconciliation::confirm_local_refund( 9201, $record->get_id() );
+	} catch ( Throwable $error ) {
+		$escaped = true; // WooCommerce 會因此刪掉紀錄。
+	}
+	YS_Assert::eq( 'finishing never throws into WooCommerce', false, $escaped );
+	YSRefundReconciliation::release_held_lock();
+}
