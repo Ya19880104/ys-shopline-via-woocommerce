@@ -23,8 +23,15 @@ dev-checkout 的真實 WooCommerce/HPOS 整合探針另以 `wp eval-file tests/i
 
 SHOPLINE create 由 request-local stub 攔截，其他 HTTP 一律阻擋；不建立遠端交易。預設在 `finally` 刪除全部測試訂單。只有通過時設定 `YS_KEEP_FIXTURES=1` 才保留最後兩張訪客訂單，供持訂單 key 的感謝頁／重新付款頁驗收，不用於「我的帳戶」頁；完成瀏覽器驗收後，以 `YS_CLEANUP_IDS=id,id` 執行同一腳本，僅刪除帶本探針標記的訂單。付款設定不寫回資料庫，不修改商品、庫存或使用者。
 
+### 退款紀錄遺失與排程
+
+`wp --user=1 eval-file tests/integration/dev-checkout-refund-record.php [情境…]` 於 dev-checkout 重現「SHOPLINE 已退款、WooCommerce 刪掉退款紀錄」：每一次退款、通知與排程各自在獨立的 PHP 程序執行（資料庫鎖到程序結束才放開），SHOPLINE 由 `pre_http_request` 模擬並記住實際退出的金額，再與 WooCommerce 的退款、庫存比對。加上 `--require=tests/integration/legacy-order-storage.php` 可改用舊的訂單儲存方式。`tests/integration/dev-checkout-schedules.php` 以真的 Action Scheduler 驗證每張等待付款確認的訂單都有自己的排程。測試訂單、商品與排程在 `finally` 刪除；中斷時用 `dev-checkout-refund-record.php clean` 清除。
+
 ## 涵蓋範圍
 
+- **退款紀錄**（[`YSRefundRecordContractTest.php`](YSRefundRecordContractTest.php)）
+  - 退款成功後，退款資料與訂單鎖保留到 WooCommerce 走完退款流程；紀錄遺失後再按同一筆不呼叫 SHOPLINE、不同的退款先擋下、庫存只加一次、手動補登不重複補建、補建失敗如實回報。
+  - 測試替身的 `as_schedule_single_action()` 與真的 Action Scheduler 一致：`$unique` 只比對 hook 與 group，執行中的工作也算。
 - **付款成功狀態設定**（[`integration/dev-checkout-issue8.php`](integration/dev-checkout-issue8.php)）
   - 於 dev-checkout 以 `wp --user=1 eval-file` 執行。使用真實 WooCommerce／HPOS、站內 REST 驗章與攔截的查詢結果，比對分期訂單由 webhook、回站、同步先入帳時的最終狀態，以及確認中收斂、續扣、付款日期、庫存和重送冪等。停寄 Email，設定只在測試 request 內覆寫，測試訂單及商品於結束時刪除。
 
